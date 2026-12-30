@@ -1,77 +1,677 @@
 // background.js
+// MV3 service worker for Zip Captions Companion Add-On v4.0.0.
+// Uses chrome.storage for persistent/session state and chrome.alarms for resilient reconnects.
 
-let ws = null;
-const COMPANION_WS_URL = 'ws://localhost:8082/';
+const PROTOCOL_VERSION = 2;
+const EXTENSION_VERSION = '4.0.0';
+const ZIP_CAPTIONS_URL = 'https://zipcaptions.app/';
+const ZIP_CAPTIONS_MATCH = '*://zipcaptions.app/*';
+const RECONNECT_ALARM = 'ws-keepalive';
 
-function connectWebSocket() {
-	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-		return;
-	}
-	console.log('Attempting to connect to Companion module...');
-	ws = new WebSocket(COMPANION_WS_URL);
+const DEFAULT_SETTINGS = {
+  companionProtocol: 'ws',
+  companionHost: 'localhost',
+  companionPort: 8082,
+  pinnedTabId: null,
+};
 
-	ws.onopen = () => {
-		console.log('Successfully connected to Companion module.');
-	};
+const ROUTE_PRIORITY = {
+  captions: 0,
+  broadcast: 1,
+  transcripts: 2,
+  settings: 3,
+  other: 4,
+  viewer: 5,
+};
 
-	ws.onmessage = (event) => {
-		const command = event.data;
-		// Handle PING from Companion to keep connection alive
-		if (command === 'PING') {
-            if (ws.readyState === WebSocket.OPEN) {
-				ws.send('PONG');
-			}
-			return;
-		}
-		
-		console.log('Received command from Companion module:', command);
-		chrome.tabs.query({ url: '*://zipcaptions.app/*' }, (tabs) => {
-			if (tabs.length > 0) {
-				chrome.tabs.sendMessage(tabs[0].id, { command: command })
-                    .catch(err => console.error("Error sending message to content script:", err.message));
-			}
-		});
-	};
+// Runtime handles only (never relied upon as source of truth across SW restarts)
+let activeSocket = null;
+let activeSocketUrl = null;
+let isConnecting = false;
+const tabPorts = new Map(); // tabId -> chrome.runtime.Port
 
-	ws.onclose = () => {
-		console.warn('Disconnected from Companion. Reconnecting in 5 seconds...');
-		ws = null;
-		setTimeout(connectWebSocket, 5000);
-	};
-
-	ws.onerror = () => {
-		console.error('WebSocket Error Occurred.');
-	};
+function detectRoute(url) {
+  try {
+    const path = new URL(url).pathname;
+    if (path === '/' || path === '') return 'captions';
+    if (path.startsWith('/stream/view')) return 'viewer';
+    if (path.startsWith('/stream')) return 'broadcast';
+    if (path.startsWith('/settings')) return 'settings';
+    if (path.startsWith('/user/transcripts')) return 'transcripts';
+    return 'other';
+  } catch {
+    return 'other';
+  }
 }
 
-// Listen for the persistent connection from content.js
-chrome.runtime.onConnect.addListener((port) => {
-	console.assert(port.name === 'zipcaptions');
-	console.log('Content script connected.');
+async function getSettings() {
+  const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const protocol = stored.companionProtocol === 'wss' ? 'wss' : 'ws';
+  const host = String(stored.companionHost || 'localhost').trim() || 'localhost';
+  const portNum = Number(stored.companionPort);
+  const port =
+    Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : 8082;
+  const pinnedTabId =
+    typeof stored.pinnedTabId === 'number' ? stored.pinnedTabId : null;
 
-	// Listen for messages from content.js (status updates, last word)
-	port.onMessage.addListener((msg) => {
-		let messageForCompanion = null;
-		if (msg.type === 'STATUS_UPDATE') {
-			messageForCompanion = JSON.stringify({ status: msg.payload });
-		} else if (msg.type === 'LAST_WORD_UPDATE') {
-			messageForCompanion = JSON.stringify({ lastWord: msg.payload });
-		}
+  return { companionProtocol: protocol, companionHost: host, companionPort: port, pinnedTabId };
+}
 
-		// Relay the message to Companion over the WebSocket
-		if (messageForCompanion && ws && ws.readyState === WebSocket.OPEN) {
-			try {
-				ws.send(messageForCompanion);
-			} catch (e) {
-				console.error('Failed to send message to Companion:', e);
-			}
-		}
-	});
+function buildWsUrl(settings) {
+  const host = settings.companionHost.includes(':') && !settings.companionHost.startsWith('[')
+    ? `[${settings.companionHost}]`
+    : settings.companionHost;
+  return `${settings.companionProtocol}://${host}:${settings.companionPort}/`;
+}
 
-	port.onDisconnect.addListener(() => {
-		console.log('Content script port disconnected.');
-	});
+async function getSessionState() {
+  return chrome.storage.session.get({
+    wsStatus: 'disconnected', // 'connected' | 'connecting' | 'disconnected' | 'error'
+    lastError: '',
+    lastDomState: {},
+    boundTabId: null,
+    originWindowIdByTab: {},
+  });
+}
+
+async function setSessionState(patch) {
+  await chrome.storage.session.set(patch);
+}
+
+async function updateBadge() {
+  const { wsStatus, lastDomState } = await getSessionState();
+  const hasTab = Boolean(lastDomState && lastDomState.tabOpen);
+
+  if (wsStatus === 'connected' && hasTab) {
+    await chrome.action.setBadgeText({ text: 'ON' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+  } else if (wsStatus === 'connected') {
+    await chrome.action.setBadgeText({ text: 'TAB' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#2563eb' });
+  } else if (wsStatus === 'connecting') {
+    await chrome.action.setBadgeText({ text: '...' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#d97706' });
+  } else {
+    await chrome.action.setBadgeText({ text: 'OFF' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
+  }
+}
+
+async function listZipCaptionsTabs() {
+  return chrome.tabs.query({ url: ZIP_CAPTIONS_MATCH });
+}
+
+async function resolveTargetTab() {
+  const settings = await getSettings();
+  const tabs = await listZipCaptionsTabs();
+  if (tabs.length === 0) return null;
+
+  if (settings.pinnedTabId !== null) {
+    const pinned = tabs.find((t) => t.id === settings.pinnedTabId);
+    if (pinned) return pinned;
+  }
+
+  let focusedWindowId = null;
+  try {
+    const focused = await chrome.windows.getLastFocused({ populate: false });
+    if (focused && focused.focused) focusedWindowId = focused.id;
+  } catch {
+    // No focused window available
+  }
+
+  const ranked = [...tabs].sort((a, b) => {
+    const routeDiff =
+      (ROUTE_PRIORITY[detectRoute(a.url)] ?? 9) -
+      (ROUTE_PRIORITY[detectRoute(b.url)] ?? 9);
+    if (routeDiff !== 0) return routeDiff;
+    const aFocused = a.active && a.windowId === focusedWindowId ? 0 : 1;
+    const bFocused = b.active && b.windowId === focusedWindowId ? 0 : 1;
+    if (aFocused !== bFocused) return aFocused - bFocused;
+    return (a.active ? 0 : 1) - (b.active ? 0 : 1);
+  });
+
+  return ranked[0];
+}
+
+async function collectBrowserState() {
+  const tab = await resolveTargetTab();
+  if (!tab) {
+    return {
+      tabOpen: false,
+      tabFocused: false,
+      tabRoute: 'none',
+      windowState: 'unknown',
+      isPopout: false,
+      captionState: 'unknown',
+      recognitionError: '',
+      pipActive: false,
+      broadcastActive: false,
+      broadcastRoomId: '',
+      broadcastJoinCode: '',
+      obsStatus: 'none',
+      lastWord: '',
+      liveText: '',
+      lastLine: '',
+      lastTranslatedWord: '',
+      liveTranslatedText: '',
+      lastTranslatedLine: '',
+    };
+  }
+
+  let winState = 'unknown';
+  let isPopout = false;
+  let winFocused = false;
+  try {
+    const win = await chrome.windows.get(tab.windowId);
+    winState = win.state || 'unknown';
+    isPopout = win.type === 'popup';
+    winFocused = Boolean(win.focused);
+  } catch {
+    // Window closed between query and get
+  }
+
+  return {
+    tabOpen: true,
+    tabFocused: Boolean(tab.active && winFocused),
+    tabRoute: detectRoute(tab.url),
+    windowState: winState,
+    isPopout,
+  };
+}
+
+function sendJsonToSocket(payload) {
+  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return false;
+  try {
+    activeSocket.send(JSON.stringify(payload));
+    return true;
+  } catch (err) {
+    console.warn('Failed to send WebSocket message:', err.message);
+    return false;
+  }
+}
+
+async function pushStateUpdate(partial) {
+  if (!partial || typeof partial !== 'object') return;
+  const session = await getSessionState();
+  const merged = { ...(session.lastDomState || {}), ...partial };
+  await setSessionState({ lastDomState: merged });
+  sendJsonToSocket({ v: PROTOCOL_VERSION, type: 'state', state: partial });
+  await updateBadge();
+}
+
+async function pushFullSnapshot() {
+  const browserState = await collectBrowserState();
+  const session = await getSessionState();
+  const merged = { ...(session.lastDomState || {}), ...browserState };
+  await setSessionState({ lastDomState: merged });
+  sendJsonToSocket({ v: PROTOCOL_VERSION, type: 'state', state: merged });
+  await updateBadge();
+
+  if (browserState.tabOpen) {
+    const tab = await resolveTargetTab();
+    if (tab) {
+      await setSessionState({ boundTabId: tab.id });
+      const port = tabPorts.get(tab.id);
+      if (port) {
+        try {
+          port.postMessage({ type: 'REQUEST_STATE' });
+        } catch {
+          tabPorts.delete(tab.id);
+        }
+      } else {
+        try {
+          await chrome.tabs.sendMessage(tab.id, { type: 'REQUEST_STATE' });
+        } catch {
+          // Tab might not have content script ready yet
+        }
+      }
+    }
+  }
+}
+
+async function handleBrowserCommand(action, params) {
+  switch (action) {
+    case 'request_state':
+      await pushFullSnapshot();
+      return true;
+
+    case 'tab_focus': {
+      let tab = await resolveTargetTab();
+      if (!tab && params.openIfMissing !== false) {
+        tab = await chrome.tabs.create({ url: ZIP_CAPTIONS_URL, active: true });
+      }
+      if (tab) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      await pushStateUpdate(await collectBrowserState());
+      return true;
+    }
+
+    case 'tab_navigate': {
+      const route = typeof params.route === 'string' ? params.route : '/';
+      const safeRoute = route.startsWith('/') ? route : '/';
+      const targetUrl = `https://zipcaptions.app${safeRoute}`;
+      let tab = await resolveTargetTab();
+      if (!tab) {
+        tab = await chrome.tabs.create({ url: targetUrl, active: true });
+      } else {
+        await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
+      }
+      await pushStateUpdate(await collectBrowserState());
+      return true;
+    }
+
+    case 'tab_reload': {
+      const tab = await resolveTargetTab();
+      if (tab) {
+        await chrome.tabs.reload(tab.id);
+      }
+      return true;
+    }
+
+    case 'window_state': {
+      const tab = await resolveTargetTab();
+      if (!tab) return true;
+      const win = await chrome.windows.get(tab.windowId);
+      const requested = params.state || 'toggle_fullscreen';
+      const nextState =
+        requested === 'toggle_fullscreen'
+          ? win.state === 'fullscreen'
+            ? 'normal'
+            : 'fullscreen'
+          : requested;
+      await chrome.windows.update(tab.windowId, { state: nextState });
+      await pushStateUpdate(await collectBrowserState());
+      return true;
+    }
+
+    case 'window_popout': {
+      const tab = await resolveTargetTab();
+      if (!tab) return true;
+      const currentWin = await chrome.windows.get(tab.windowId);
+      const mode = params.mode || 'toggle';
+      const session = await getSessionState();
+      const originMap = { ...(session.originWindowIdByTab || {}) };
+
+      const wantsPopout =
+        mode === 'popout' || (mode === 'toggle' && currentWin.type !== 'popup');
+      const wantsDock =
+        mode === 'dock' || (mode === 'toggle' && currentWin.type === 'popup');
+
+      if (wantsPopout && currentWin.type !== 'popup') {
+        originMap[String(tab.id)] = currentWin.id;
+        await setSessionState({ originWindowIdByTab: originMap });
+        const createOptions = {
+          tabId: tab.id,
+          type: 'popup',
+          focused: true,
+        };
+        if (Number.isFinite(params.width)) createOptions.width = Math.round(params.width);
+        if (Number.isFinite(params.height)) createOptions.height = Math.round(params.height);
+        if (Number.isFinite(params.left)) createOptions.left = Math.round(params.left);
+        if (Number.isFinite(params.top)) createOptions.top = Math.round(params.top);
+        await chrome.windows.create(createOptions);
+      } else if (wantsDock && currentWin.type === 'popup') {
+        const originId = originMap[String(tab.id)];
+        let docked = false;
+        if (typeof originId === 'number') {
+          try {
+            await chrome.windows.get(originId);
+            await chrome.tabs.move(tab.id, { windowId: originId, index: -1 });
+            await chrome.tabs.update(tab.id, { active: true });
+            await chrome.windows.update(originId, { focused: true });
+            docked = true;
+          } catch {
+            // Origin window no longer exists
+          }
+        }
+        if (!docked) {
+          const allWindows = await chrome.windows.getAll({ populate: false });
+          const normalWin = allWindows.find((w) => w.type === 'normal');
+          if (normalWin) {
+            await chrome.tabs.move(tab.id, { windowId: normalWin.id, index: -1 });
+            await chrome.tabs.update(tab.id, { active: true });
+          } else {
+            await chrome.windows.create({ tabId: tab.id, type: 'normal', focused: true });
+          }
+        }
+        delete originMap[String(tab.id)];
+        await setSessionState({ originWindowIdByTab: originMap });
+      }
+      await pushStateUpdate(await collectBrowserState());
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+async function handleIncomingCompanionMessage(rawData) {
+  if (rawData === 'PING') {
+    if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+      activeSocket.send('PONG');
+    }
+    return;
+  }
+
+  let commandObj = null;
+  if (rawData === 'TOGGLE_LISTEN') {
+    commandObj = { v: PROTOCOL_VERSION, type: 'command', action: 'listen', params: { mode: 'toggle' } };
+  } else if (rawData === 'PLAY_PAUSE') {
+    commandObj = { v: PROTOCOL_VERSION, type: 'command', action: 'pause', params: { mode: 'toggle' } };
+  } else {
+    try {
+      const parsed = JSON.parse(rawData);
+      if (parsed && parsed.v === PROTOCOL_VERSION && parsed.type === 'command') {
+        commandObj = parsed;
+      }
+    } catch {
+      console.warn('Ignoring unrecognized Companion message:', rawData);
+      return;
+    }
+  }
+
+  if (!commandObj) return;
+
+  const handledByBg = await handleBrowserCommand(commandObj.action, commandObj.params || {});
+  if (handledByBg) return;
+
+  const targetTab = await resolveTargetTab();
+  if (!targetTab) {
+    console.warn(`Cannot execute "${commandObj.action}": No Zip Captions tab open.`);
+    return;
+  }
+
+  try {
+    await chrome.tabs.sendMessage(targetTab.id, commandObj);
+  } catch (err) {
+    console.warn(`Failed sending "${commandObj.action}" to tab ${targetTab.id}:`, err.message);
+  }
+}
+
+function closeActiveSocket() {
+  const sock = activeSocket;
+  activeSocket = null;
+  activeSocketUrl = null;
+  isConnecting = false;
+  if (sock) {
+    try {
+      sock.onclose = null;
+      sock.onerror = null;
+      sock.onmessage = null;
+      sock.onopen = null;
+      sock.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+async function connectWebSocket(force = false) {
+  const settings = await getSettings();
+  const url = buildWsUrl(settings);
+
+  if (
+    !force &&
+    activeSocket &&
+    activeSocketUrl === url &&
+    (activeSocket.readyState === WebSocket.OPEN ||
+      activeSocket.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
+  if (force || (activeSocketUrl && activeSocketUrl !== url)) {
+    closeActiveSocket();
+  }
+
+  if (isConnecting) return;
+  isConnecting = true;
+  activeSocketUrl = url;
+  await setSessionState({ wsStatus: 'connecting', lastError: '' });
+  await updateBadge();
+
+  let socket;
+  try {
+    socket = new WebSocket(url);
+  } catch (err) {
+    isConnecting = false;
+    await setSessionState({ wsStatus: 'error', lastError: err.message });
+    await updateBadge();
+    return;
+  }
+
+  activeSocket = socket;
+
+  socket.onopen = async () => {
+    if (activeSocket !== socket) return;
+    isConnecting = false;
+    await setSessionState({ wsStatus: 'connected', lastError: '' });
+    sendJsonToSocket({
+      v: PROTOCOL_VERSION,
+      type: 'hello',
+      client: 'zipkeys',
+      version: EXTENSION_VERSION,
+    });
+    await pushFullSnapshot();
+  };
+
+  socket.onmessage = async (event) => {
+    if (activeSocket !== socket) return;
+    try {
+      await handleIncomingCompanionMessage(String(event.data));
+    } catch (err) {
+      console.warn('Error handling Companion message:', err.message);
+    }
+  };
+
+  socket.onclose = async () => {
+    if (activeSocket !== socket) return;
+    activeSocket = null;
+    isConnecting = false;
+    await setSessionState({ wsStatus: 'disconnected' });
+    await updateBadge();
+    setTimeout(() => {
+      connectWebSocket(false).catch(() => {});
+    }, 5000);
+  };
+
+  socket.onerror = async () => {
+    if (activeSocket !== socket) return;
+    isConnecting = false;
+    await setSessionState({
+      wsStatus: 'error',
+      lastError: `Unable to reach ${url}`,
+    });
+    await updateBadge();
+  };
+}
+
+function ensureReconnectAlarm() {
+  chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+}
+
+// --- Top-level Synchronous Event Listeners (MV3 requirement) ---
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const existing = await chrome.storage.local.get(null);
+  const toSet = {};
+  for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+    if (existing[k] === undefined) toSet[k] = v;
+  }
+  if (Object.keys(toSet).length > 0) {
+    await chrome.storage.local.set(toSet);
+  }
+  ensureReconnectAlarm();
+  await connectWebSocket();
 });
 
-// Initial connection
-connectWebSocket();
+chrome.runtime.onStartup.addListener(async () => {
+  ensureReconnectAlarm();
+  await connectWebSocket();
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === RECONNECT_ALARM) {
+    await connectWebSocket(false);
+  }
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'zipcaptions') return;
+  const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
+  if (tabId !== null) {
+    tabPorts.set(tabId, port);
+  }
+
+  ensureReconnectAlarm();
+  connectWebSocket(false).catch(() => {});
+
+  port.onMessage.addListener(async (msg) => {
+    if (!msg) return;
+    const target = await resolveTargetTab();
+    // Only forward state updates from the currently selected/bound Zip Captions tab
+    if (target && tabId !== null && target.id !== tabId) {
+      return;
+    }
+    if (msg.type === 'STATE_DELTA' && msg.payload) {
+      await pushStateUpdate(msg.payload);
+    }
+  });
+
+  port.onDisconnect.addListener(async () => {
+    if (tabId !== null && tabPorts.get(tabId) === port) {
+      tabPorts.delete(tabId);
+    }
+    await pushStateUpdate(await collectBrowserState());
+  });
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  tabPorts.delete(tabId);
+  const settings = await getSettings();
+  if (settings.pinnedTabId === tabId) {
+    await chrome.storage.local.set({ pinnedTabId: null });
+  }
+  const session = await getSessionState();
+  if (session.originWindowIdByTab && session.originWindowIdByTab[String(tabId)] !== undefined) {
+    const originMap = { ...session.originWindowIdByTab };
+    delete originMap[String(tabId)];
+    await setSessionState({ originWindowIdByTab: originMap });
+  }
+  await pushStateUpdate(await collectBrowserState());
+});
+
+chrome.tabs.onActivated.addListener(async () => {
+  await pushStateUpdate(await collectBrowserState());
+});
+
+chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === 'complete') {
+    if (tab && tab.url && tab.url.includes('zipcaptions.app')) {
+      await pushStateUpdate(await collectBrowserState());
+    }
+  }
+});
+
+chrome.windows.onFocusChanged.addListener(async () => {
+  await pushStateUpdate(await collectBrowserState());
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || !message.type) return false;
+
+  (async () => {
+    try {
+      switch (message.type) {
+        case 'GET_STATUS': {
+          const settings = await getSettings();
+          const session = await getSessionState();
+          const tabs = await listZipCaptionsTabs();
+          const targetTab = await resolveTargetTab();
+          sendResponse({
+            ok: true,
+            settings,
+            wsStatus: session.wsStatus,
+            lastError: session.lastError,
+            wsUrl: buildWsUrl(settings),
+            boundTabId: targetTab ? targetTab.id : null,
+            tabs: tabs.map((t) => ({
+              id: t.id,
+              title: t.title || 'Zip Captions',
+              url: t.url || ZIP_CAPTIONS_URL,
+              route: detectRoute(t.url),
+            })),
+          });
+          return;
+        }
+
+        case 'SAVE_SETTINGS': {
+          const incoming = message.settings || {};
+          const protocol = incoming.companionProtocol === 'wss' ? 'wss' : 'ws';
+          const host = String(incoming.companionHost || '').trim();
+          const port = Number(incoming.companionPort);
+          if (!host) {
+            sendResponse({ ok: false, error: 'Host is required.' });
+            return;
+          }
+          if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+            sendResponse({ ok: false, error: 'Port must be between 1024 and 65535.' });
+            return;
+          }
+          await chrome.storage.local.set({
+            companionProtocol: protocol,
+            companionHost: host,
+            companionPort: port,
+          });
+          ensureReconnectAlarm();
+          await connectWebSocket(true);
+          sendResponse({ ok: true });
+          return;
+        }
+
+        case 'PIN_TAB': {
+          const pinnedTabId =
+            typeof message.tabId === 'number' ? message.tabId : null;
+          await chrome.storage.local.set({ pinnedTabId });
+          await pushFullSnapshot();
+          sendResponse({ ok: true });
+          return;
+        }
+
+        case 'RECONNECT': {
+          ensureReconnectAlarm();
+          await connectWebSocket(true);
+          sendResponse({ ok: true });
+          return;
+        }
+
+        case 'FOCUS_TAB': {
+          await handleBrowserCommand('tab_focus', { openIfMissing: true });
+          sendResponse({ ok: true });
+          return;
+        }
+
+        case 'OPEN_APP': {
+          await chrome.tabs.create({ url: ZIP_CAPTIONS_URL, active: true });
+          await pushStateUpdate(await collectBrowserState());
+          sendResponse({ ok: true });
+          return;
+        }
+
+        default:
+          sendResponse({ ok: false, error: `Unknown message type: ${message.type}` });
+      }
+    } catch (err) {
+      sendResponse({ ok: false, error: err.message });
+    }
+  })();
+
+  return true;
+});
+
+// Kick off alarm and initial connection on service worker boot
+ensureReconnectAlarm();
+connectWebSocket(false).catch(() => {});

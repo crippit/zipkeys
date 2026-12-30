@@ -1,0 +1,504 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const bridge = require('../lib/dom-bridge.js');
+
+// Minimal DOM tree mock supporting tag, .class, [attr="val"], descendant, and comma selectors
+class MockElement {
+  constructor(tag, attrs = {}, children = [], text = '') {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.children = [];
+    this.parentNode = null;
+    this._text = text;
+    this.clicks = 0;
+    this.events = [];
+    this.value = attrs.value ?? '';
+    this.checked = Boolean(attrs.checked);
+    this.classList = {
+      contains: (cls) =>
+        String(this.attrs.class || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .includes(cls),
+    };
+    for (const child of children) {
+      this.appendChild(child);
+    }
+  }
+
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) this.children.splice(idx, 1);
+    child.parentNode = null;
+  }
+
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, name)
+      ? String(this.attrs[name])
+      : null;
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join('');
+  }
+
+  cloneNode(deep) {
+    const clonedChildren = deep ? this.children.map((c) => c.cloneNode(true)) : [];
+    return new MockElement(this.tagName, { ...this.attrs }, clonedChildren, this._text);
+  }
+
+  click() {
+    this.clicks += 1;
+    if (typeof this.onClick === 'function') this.onClick();
+  }
+
+  dispatchEvent(ev) {
+    this.events.push(ev.type);
+  }
+
+  matchesSimple(simple) {
+    let rest = simple.trim();
+    if (!rest) return false;
+
+    const attrMatches = [];
+    rest = rest.replace(/\[([^=\]]+)(?:="([^"]*)")?\]/g, (_m, k, v) => {
+      attrMatches.push([k.trim(), v]);
+      return '';
+    });
+
+    const classMatches = [];
+    rest = rest.replace(/\.([a-zA-Z0-9_-]+)/g, (_m, cls) => {
+      classMatches.push(cls);
+      return '';
+    });
+
+    if (rest && rest !== '*' && this.tagName !== rest.toUpperCase()) {
+      return false;
+    }
+    for (const cls of classMatches) {
+      if (!this.classList.contains(cls)) return false;
+    }
+    for (const [k, v] of attrMatches) {
+      const actual = this.getAttribute(k);
+      if (v === undefined) {
+        if (actual === null) return false;
+      } else if (actual !== v) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  allDescendants() {
+    const out = [];
+    for (const c of this.children) {
+      out.push(c, ...c.allDescendants());
+    }
+    return out;
+  }
+
+  matchesChain(parts, idx) {
+    if (!this.matchesSimple(parts[idx])) return false;
+    if (idx === 0) return true;
+    let p = this.parentNode;
+    while (p) {
+      if (p.matchesChain(parts, idx - 1)) return true;
+      p = p.parentNode;
+    }
+    return false;
+  }
+
+  querySelectorAll(selector) {
+    const groups = selector.split(',').map((s) => s.trim()).filter(Boolean);
+    const descendants = this.allDescendants();
+    const seen = new Set();
+    const results = [];
+    for (const el of descendants) {
+      for (const group of groups) {
+        const parts = group.split(/\s+/).filter(Boolean);
+        if (el.matchesChain(parts, parts.length - 1)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+          break;
+        }
+      }
+    }
+    return results;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function el(tag, attrs, children, text) {
+  return new MockElement(tag, attrs, children, text);
+}
+
+function makeStorage(obj) {
+  return {
+    getItem: (key) => (key === 'settings' && obj !== undefined ? JSON.stringify(obj) : null),
+  };
+}
+
+function buildCaptionApp({
+  micTestId = 'zc-recog-toggle',
+  micTip = 'Écouter',
+  micClass = 'btn btn-circle btn-accent',
+  micIcon = 'heroMicrophoneSlash',
+  micSparkles = false,
+  drawerPresent = false,
+  pauseIcon = 'heroPause',
+  pausedBadge = false,
+  inPip = false,
+  modelState = 'none',
+  obsClass = 'badge-success',
+  broadcasting = false,
+} = {}) {
+  const micChildren = [el('ng-icon', { name: micIcon, 'data-tip': micTip })];
+  if (micSparkles) micChildren.push(el('ng-icon', { name: 'heroSparkles' }));
+  const micBtn = el('button', { 'data-testid': micTestId, class: micClass, 'data-tip': micTip }, micChildren);
+
+  const pauseBtn = el('button', { class: 'btn' }, [el('ng-icon', { name: pauseIcon })]);
+  const clearBtn = el('button', { 'data-testid': 'zc-recog-clear' });
+  const textSizeInc = el('button', {}, [el('ng-icon', { name: 'tablerTextIncrease' })]);
+  const textSizeDec = el('button', {}, [el('ng-icon', { name: 'tablerTextDecrease' })]);
+  const textSizeDetails = el('details', {}, [
+    el('summary', {}, [el('ng-icon', { name: 'tablerTextSize' })]),
+    textSizeInc,
+    textSizeDec,
+  ]);
+  const lineInc = el('button', {}, [el('ng-icon', { name: 'tablerPlus' })]);
+  const lineDec = el('button', {}, [el('ng-icon', { name: 'tablerMinus' })]);
+  const lineDetails = el('details', {}, [
+    el('summary', {}, [el('ng-icon', { name: 'tablerLineHeight' })]),
+    lineInc,
+    lineDec,
+  ]);
+  const histInc = el('button', {}, [el('ng-icon', { name: 'tablerPlus' })]);
+  const histDec = el('button', {}, [el('ng-icon', { name: 'tablerMinus' })]);
+  const histDetails = el('details', {}, [
+    el('summary', {}, [el('ng-icon', { name: 'tablerHistory' })]),
+    histInc,
+    histDec,
+  ]);
+
+  const transToggle = el('input', { 'data-testid': 'zc-sidebar-translation-enable', type: 'checkbox', checked: true });
+  const modeSplit = el('button', { 'data-testid': 'zc-sidebar-mode-split' });
+  const modeTrans = el('button', { 'data-testid': 'zc-sidebar-mode-translated' });
+  const modeOrig = el('button', { 'data-testid': 'zc-sidebar-original-only' });
+  const targetLang = el('select', { 'data-testid': 'zc-sidebar-target-lang', value: 'es' }, [
+    el('option', { value: 'es' }, [], 'Spanish'),
+    el('option', { value: 'fr' }, [], 'French'),
+  ]);
+  const orientVert = el('button', { 'data-testid': 'zc-sidebar-orientation-vertical' });
+  const orientHoriz = el('button', { 'data-testid': 'zc-sidebar-orientation-horizontal' });
+  const swapPanes = el('button', { 'data-testid': 'zc-sidebar-swap-panes' });
+  const pipOrig = el('button', { 'data-testid': 'zc-sidebar-pip-original' });
+  const pipTrans = el('button', { 'data-testid': 'zc-sidebar-pip-translated' });
+  const pipSplit = el('button', { 'data-testid': 'zc-sidebar-pip-split' });
+  const flowBtn = el('button', { 'data-testid': 'zc-recog-flow' });
+
+  const sidebar = el('app-recognition-control-sidebar', {}, [
+    pauseBtn,
+    clearBtn,
+    textSizeDetails,
+    lineDetails,
+    histDetails,
+    transToggle,
+    modeSplit,
+    modeTrans,
+    modeOrig,
+    targetLang,
+    orientVert,
+    orientHoriz,
+    swapPanes,
+    pipOrig,
+    pipTrans,
+    pipSplit,
+    flowBtn,
+  ]);
+
+  const origPane = el('div', { 'data-testid': 'zc-caption-pane-original' }, [
+    el('app-recognized-text', {}, [
+      ...(pausedBadge ? [el('div', { class: 'badge badge-warning' }, [], 'Paused')] : []),
+      el('div', { 'data-testid': 'zc-caption-line' }, [
+        el('span', { 'data-testid': 'zc-line-lang' }, [], 'FR'),
+      ], 'Hello everyone'),
+    ]),
+    el('app-recognized-live-text', {}, [
+      el('div', { class: 'recognized-text live' }, [], 'Welcome back team'),
+    ]),
+  ]);
+
+  const transPane = el('div', { 'data-testid': 'zc-caption-pane-translated' }, [
+    el('app-recognized-text', {}, [
+      el('div', { 'data-testid': 'zc-caption-line' }, [], 'Hola a todos'),
+      el('div', { 'data-testid': 'zc-caption-line' }, [
+        el('span', { 'data-testid': 'zc-line-pending' }, [], '…'),
+      ]),
+    ]),
+    el('app-recognized-live-text', {}, [
+      el('div', { class: 'recognized-text live' }, [], ''),
+    ]),
+    ...(modelState === 'downloadable'
+      ? [el('button', { 'data-testid': 'zc-caption-download-model' })]
+      : []),
+    ...(modelState === 'downloading'
+      ? [
+          el('div', { 'data-testid': 'zc-caption-download-progress' }, [
+            el('progress', { value: '64', max: '100' }),
+          ]),
+        ]
+      : []),
+    ...(modelState === 'failing'
+      ? [el('div', { 'data-testid': 'zc-caption-translate-failed' })]
+      : []),
+  ]);
+
+  const pipFeedOrig = el('button', { 'data-testid': 'zc-pip-feed-original' });
+  const pipFeedSplit = el('button', { 'data-testid': 'zc-pip-feed-split' });
+  const captionArea = el('div', { class: 'caption-container' }, [
+    origPane,
+    transPane,
+    pipFeedOrig,
+    pipFeedSplit,
+  ]);
+
+  const obsEl = el('app-obs-connection-status', {}, [
+    el('span', { class: `indicator-item badge ${obsClass}` }),
+  ]);
+
+  const mainChildren = [micBtn, obsEl, sidebar];
+  if (drawerPresent) mainChildren.push(el('label', { for: 'drawer-enable' }));
+  if (broadcasting) {
+    mainChildren.push(
+      el('button', { 'data-testid': 'zc-share-end' }),
+      el('button', { 'data-testid': 'zc-share-end-confirm' }),
+      el('div', { 'data-testid': 'zc-share-session-id' }, [], 'room-42'),
+      el('div', { 'data-testid': 'zc-share-join-code' }, [], '123456')
+    );
+  }
+
+  let pipReturnBtn = null;
+  let pipDoc = null;
+  if (inPip) {
+    pipReturnBtn = el('button', { 'data-testid': 'zc-pip-return' });
+    mainChildren.push(pipReturnBtn);
+    pipDoc = el('document', {}, [captionArea]);
+    pipDoc.fullscreenElement = null;
+  } else {
+    mainChildren.push(captionArea);
+  }
+
+  const doc = el('document', {}, mainChildren);
+  doc.fullscreenElement = null;
+  const win = {
+    location: { pathname: '/' },
+    SpeechRecognition: function SpeechRecognition() {},
+    documentPictureInPicture: {
+      window: inPip ? { document: pipDoc, close: () => { win.pipClosed = true; } } : null,
+    },
+    Event: class FakeEvent {
+      constructor(type, opts) {
+        this.type = type;
+        this.bubbles = Boolean(opts && opts.bubbles);
+      }
+    },
+  };
+
+  return {
+    doc,
+    win,
+    refs: {
+      micBtn,
+      pauseBtn,
+      clearBtn,
+      textSizeInc,
+      textSizeDec,
+      lineInc,
+      lineDec,
+      histInc,
+      histDec,
+      transToggle,
+      modeSplit,
+      modeTrans,
+      modeOrig,
+      targetLang,
+      orientVert,
+      orientHoriz,
+      swapPanes,
+      pipOrig,
+      pipTrans,
+      pipSplit,
+      pipFeedOrig,
+      pipFeedSplit,
+      pipReturnBtn,
+      flowBtn,
+    },
+  };
+}
+
+test('language-agnostic 4-state recognition detection works in non-English locales', () => {
+  const stopped = buildCaptionApp({ micTip: 'Écouter', micIcon: 'heroMicrophoneSlash', micClass: 'btn btn-accent' });
+  assert.equal(bridge.extractDomState(stopped.doc, stopped.win, makeStorage({})).captionState, 'stopped');
+
+  const running = buildCaptionApp({ micTip: 'Arrêter', micIcon: 'heroMicrophone', micClass: 'btn btn-primary', drawerPresent: true });
+  assert.equal(bridge.extractDomState(running.doc, running.win, makeStorage({})).captionState, 'running');
+
+  const paused = buildCaptionApp({ micTip: 'Arrêter', micIcon: 'heroMicrophoneSlash', micClass: 'btn btn-primary', pauseIcon: 'heroPlayPause', drawerPresent: true, pausedBadge: true });
+  assert.equal(bridge.extractDomState(paused.doc, paused.win, makeStorage({})).captionState, 'paused');
+
+  const errored = buildCaptionApp({ micTestId: 'zc-recog-audio-enable', micTip: 'Error mic', micIcon: 'heroExclamationTriangle', micClass: 'btn btn-error' });
+  const errState = bridge.extractDomState(errored.doc, errored.win, makeStorage({}));
+  assert.equal(errState.captionState, 'error');
+  assert.equal(errState.recognitionEngine, 'azure');
+});
+
+test('split-pane caption extraction separates panes, strips language badge, ignores pending placeholder, and reads inside Document PiP', () => {
+  const app = buildCaptionApp({ inPip: true, modelState: 'downloading', broadcasting: true });
+  const storage = makeStorage({
+    lang: 'en',
+    dialect: 'en-US',
+    textSize: 'textSize-4xl',
+    lineHeight: 'lineHeight-relaxed',
+    renderHistory: 20,
+    textFlow: 'top-down',
+    theme: 'Zip-Dark',
+    fontFamily: 'Lexend',
+    shortcutsEnabled: false,
+    transcription: { enabled: true },
+    translation: {
+      enabled: true,
+      mode: 'split',
+      targetLanguage: 'es',
+      splitOrientation: 'horizontal',
+      paneOrder: 'translated-first',
+      pipContent: 'split',
+      obsFeed: 'translated',
+    },
+  });
+
+  const state = bridge.extractDomState(app.doc, app.win, storage);
+  assert.equal(state.pipSupported, true);
+  assert.equal(state.pipActive, true);
+  assert.equal(state.liveText, 'Welcome back team');
+  assert.equal(state.lastWord, 'team');
+  assert.equal(state.lastLine, 'Hello everyone');
+  assert.equal(state.lastTranslatedLine, 'Hola a todos');
+  assert.equal(state.lastTranslatedWord, 'todos');
+  assert.equal(state.translationModelStatus, 'downloading');
+  assert.equal(state.translationDownloadProgress, 64);
+  assert.equal(state.obsStatus, 'streaming');
+  assert.equal(state.obsFeed, 'translated');
+  assert.equal(state.broadcastActive, true);
+  assert.equal(state.broadcastRoomId, 'room-42');
+  assert.equal(state.broadcastJoinCode, '123456');
+  assert.equal(state.renderHistory, 20);
+  assert.equal(state.shortcutsEnabled, false);
+  assert.equal(state.transcriptionEnabled, true);
+});
+
+test('readStoredSettings handles missing or malformed JSON gracefully', () => {
+  const badStorage = { getItem: () => '{broken' };
+  const s = bridge.readStoredSettings(badStorage);
+  assert.equal(s.renderHistory, 15);
+  assert.equal(s.translationEnabled, false);
+  assert.equal(s.textFlow, 'bottom-up');
+});
+
+test('executeDomCommand triggers all Zip Captions v0.6.2 actions including heroPlayPause fix and PiP window controls', () => {
+  const app = buildCaptionApp({
+    inPip: true,
+    pauseIcon: 'heroPlayPause',
+    drawerPresent: true,
+    broadcasting: true,
+  });
+  const storage = makeStorage({
+    translation: { enabled: true, mode: 'split', targetLanguage: 'es', splitOrientation: 'vertical', pipContent: 'original' },
+    textFlow: 'bottom-up',
+  });
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'listen', { mode: 'toggle' }).ok, true);
+  assert.equal(app.refs.micBtn.clicks, 1);
+
+  // heroPlayPause resume fix
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'pause', { mode: 'resume' }).ok, true);
+  assert.equal(app.refs.pauseBtn.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'clear_screen', {}).ok, true);
+  assert.equal(app.refs.clearBtn.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'translation_enable', { mode: 'off' }).ok, true);
+  assert.equal(app.refs.transToggle.checked, false);
+  assert.ok(app.refs.transToggle.events.includes('change'));
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'translation_mode', { mode: 'translated-only' }).ok, true);
+  assert.equal(app.refs.modeTrans.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'translation_target_language', { language: 'fr' }).ok, true);
+  assert.equal(app.refs.targetLang.value, 'fr');
+  assert.ok(app.refs.targetLang.events.includes('change'));
+
+  const unavailableLangResult = bridge.executeDomCommand(app.doc, app.win, storage, 'translation_target_language', { language: 'en' });
+  assert.equal(unavailableLangResult.ok, false);
+  assert.equal(app.refs.targetLang.value, 'fr');
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'translation_orientation', { orientation: 'horizontal' }).ok, true);
+  assert.equal(app.refs.orientHoriz.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'translation_swap_panes', {}).ok, true);
+  assert.equal(app.refs.swapPanes.clicks, 1);
+
+  // PiP feed switch prefers zc-pip-feed-* inside the floating PiP doc
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'pip_content', { content: 'split' }).ok, true);
+  assert.equal(app.refs.pipFeedSplit.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'pip_close', {}).ok, true);
+  assert.equal(app.refs.pipReturnBtn.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'text_size', { direction: 'increase' }).ok, true);
+  assert.equal(app.refs.textSizeInc.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'line_height', { direction: 'decrease' }).ok, true);
+  assert.equal(app.refs.lineDec.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'render_history', { direction: 'increase' }).ok, true);
+  assert.equal(app.refs.histInc.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'text_flow', { flow: 'top-down' }).ok, true);
+  assert.equal(app.refs.flowBtn.clicks, 1);
+
+  assert.equal(bridge.executeDomCommand(app.doc, app.win, storage, 'broadcast_end', { confirm: true }).ok, true);
+  assert.equal(app.doc.querySelector('[data-testid="zc-share-end"]').clicks, 1);
+  assert.equal(app.doc.querySelector('[data-testid="zc-share-end-confirm"]').clicks, 1);
+});
+
+test('normalizeCommandMessage maps both v2 commands and legacy strings', () => {
+  assert.deepEqual(bridge.normalizeCommandMessage('TOGGLE_LISTEN'), {
+    action: 'listen',
+    params: { mode: 'toggle' },
+  });
+  assert.deepEqual(bridge.normalizeCommandMessage({ command: 'PLAY_PAUSE' }), {
+    action: 'pause',
+    params: { mode: 'toggle' },
+  });
+  assert.deepEqual(
+    bridge.normalizeCommandMessage({ v: 2, type: 'command', action: 'clear_screen', params: {} }),
+    { action: 'clear_screen', params: {} }
+  );
+  assert.equal(bridge.normalizeCommandMessage('UNKNOWN'), null);
+});
