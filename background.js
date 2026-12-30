@@ -243,8 +243,31 @@ async function handleBrowserCommand(action, params) {
         tab = await chrome.tabs.create({ url: ZIP_CAPTIONS_URL, active: true });
       }
       if (tab) {
+        let win = null;
+        try {
+          win = await chrome.windows.get(tab.windowId);
+        } catch {
+          // Window lookup failed; fall back to focused: true
+        }
         await chrome.tabs.update(tab.id, { active: true });
-        await chrome.windows.update(tab.windowId, { focused: true });
+        await chrome.windows.update(
+          tab.windowId,
+          win && win.state === 'minimized'
+            ? { state: 'normal', focused: true }
+            : { focused: true }
+        );
+        if (params.blurActiveElement === true) {
+          try {
+            await chrome.tabs.sendMessage(tab.id, {
+              v: PROTOCOL_VERSION,
+              type: 'command',
+              action: 'blur_active_element',
+              params: {},
+            });
+          } catch {
+            // Content script may not be ready; never fail tab_focus
+          }
+        }
       }
       await pushStateUpdate(await collectBrowserState());
       return true;

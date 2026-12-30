@@ -502,3 +502,52 @@ test('normalizeCommandMessage maps both v2 commands and legacy strings', () => {
   );
   assert.equal(bridge.normalizeCommandMessage('UNKNOWN'), null);
 });
+
+test('readStoredSettings defaults and parses custom togglePipShortcut', () => {
+  const defaultSettings = bridge.readStoredSettings(makeStorage({}));
+  assert.equal(defaultSettings.togglePipShortcut, 'KeyI');
+
+  const app = buildCaptionApp();
+  const customStorage = makeStorage({ shortcuts: { togglePip: 'KeyK' } });
+  const domState = bridge.extractDomState(app.doc, app.win, customStorage);
+  assert.equal(domState.togglePipShortcut, 'KeyK');
+
+  const blankStorage = makeStorage({ shortcuts: { togglePip: '   ' } });
+  assert.equal(bridge.readStoredSettings(blankStorage).togglePipShortcut, 'KeyI');
+});
+
+test('blur_active_element blurs non-body activeElement and is a safe no-op otherwise', () => {
+  const app = buildCaptionApp();
+  const storage = makeStorage({});
+  let blurred = 0;
+
+  const inputEl = el('input');
+  inputEl.blur = () => {
+    blurred += 1;
+  };
+  app.doc.activeElement = inputEl;
+  assert.equal(
+    bridge.executeDomCommand(app.doc, app.win, storage, 'blur_active_element', {}).ok,
+    true
+  );
+  assert.equal(blurred, 1);
+
+  const bodyEl = el('body');
+  let bodyBlurred = 0;
+  bodyEl.blur = () => {
+    bodyBlurred += 1;
+  };
+  app.doc.body = bodyEl;
+  app.doc.activeElement = bodyEl;
+  assert.equal(
+    bridge.executeDomCommand(app.doc, app.win, storage, 'blur_active_element', {}).ok,
+    true
+  );
+  assert.equal(bodyBlurred, 0);
+
+  app.doc.activeElement = null;
+  assert.equal(
+    bridge.executeDomCommand(app.doc, app.win, storage, 'blur_active_element', {}).ok,
+    true
+  );
+});
