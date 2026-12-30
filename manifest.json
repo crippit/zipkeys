@@ -3,7 +3,7 @@
   "name": "Zip Captions Companion Add-On",
   "version": "4.0.0",
   "description": "Connects Bitfocus Companion to Zip Captions for live recognition, translation, Document PiP, display, broadcast, and window control.",
-  "permissions": ["tabs", "storage", "alarms"],
+  "permissions": ["tabs", "storage", "alarms", "scripting"],
   "host_permissions": ["https://zipcaptions.app/*"],
   "optional_host_permissions": [
     "http://localhost/*",

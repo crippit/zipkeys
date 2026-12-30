@@ -2,6 +2,11 @@
 // Bridges the Zip Captions tab (and its Document PiP window) to the MV3 service worker.
 
 (() => {
+  if (globalThis.__zipKeysContentInitialized) {
+    return;
+  }
+  globalThis.__zipKeysContentInitialized = true;
+
   const bridge = globalThis.ZipKeysDomBridge;
   if (!bridge) {
     console.error('Zip Captions Companion Bridge: lib/dom-bridge.js not loaded.');

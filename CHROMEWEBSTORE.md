@@ -28,6 +28,7 @@ Key capabilities:
 | `tabs` | Detects open Zip Captions tabs, displays their titles and active route in the extension popup so users can pin a tab, and lets Companion focus, open, reload, or navigate the chosen tab. |
 | `storage` | Saves the user's Companion server host, port, protocol, and pinned tab locally, and keeps temporary connection status available while the extension wakes up. |
 | `alarms` | Checks periodically whether the connection to Bitfocus Companion has dropped so it automatically reconnects after browser inactivity or Companion restarts. |
+| `scripting` | Automatically re-attaches the Zip Captions bridge to already-open Zip Captions tabs after installing, updating, or reloading the extension so controls work immediately without refreshing the page. |
 | `https://zipcaptions.app/*` (host permission) | Enables the extension to read live caption status and trigger buttons inside the user's open Zip Captions tab. |
 | `http://localhost/*`, `http://127.0.0.1/*`, `https://*.zipcaptions.app/*` (optional host permissions) | Reserved for future optional support of local or staging Zip Captions deployments when explicitly enabled by the user. |
 

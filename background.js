@@ -201,6 +201,38 @@ async function pushStateUpdate(partial) {
   await updateBadge();
 }
 
+async function ensureContentScript(tabId) {
+  if (tabPorts.has(tabId)) return true;
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+    return false;
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['lib/dom-bridge.js', 'content.js'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendCommandToTab(tabId, message) {
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+    return true;
+  } catch {
+    const injected = await ensureContentScript(tabId);
+    if (!injected) return false;
+    try {
+      await chrome.tabs.sendMessage(tabId, message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 async function pushFullSnapshot() {
   const browserState = await collectBrowserState();
   const session = await getSessionState();
@@ -219,13 +251,10 @@ async function pushFullSnapshot() {
           port.postMessage({ type: 'REQUEST_STATE' });
         } catch {
           tabPorts.delete(tab.id);
+          await sendCommandToTab(tab.id, { type: 'REQUEST_STATE' });
         }
       } else {
-        try {
-          await chrome.tabs.sendMessage(tab.id, { type: 'REQUEST_STATE' });
-        } catch {
-          // Tab might not have content script ready yet
-        }
+        await sendCommandToTab(tab.id, { type: 'REQUEST_STATE' });
       }
     }
   }
@@ -257,16 +286,12 @@ async function handleBrowserCommand(action, params) {
             : { focused: true }
         );
         if (params.blurActiveElement === true) {
-          try {
-            await chrome.tabs.sendMessage(tab.id, {
-              v: PROTOCOL_VERSION,
-              type: 'command',
-              action: 'blur_active_element',
-              params: {},
-            });
-          } catch {
-            // Content script may not be ready; never fail tab_focus
-          }
+          await sendCommandToTab(tab.id, {
+            v: PROTOCOL_VERSION,
+            type: 'command',
+            action: 'blur_active_element',
+            params: {},
+          });
         }
       }
       await pushStateUpdate(await collectBrowserState());
@@ -430,10 +455,11 @@ async function handleIncomingCompanionMessage(rawData) {
     return;
   }
 
-  try {
-    await chrome.tabs.sendMessage(targetTab.id, commandObj);
-  } catch (err) {
-    console.warn(`Failed sending "${commandObj.action}" to tab ${targetTab.id}:`, err.message);
+  const sent = await sendCommandToTab(targetTab.id, commandObj);
+  if (!sent) {
+    console.warn(
+      `Failed sending "${commandObj.action}" to tab ${targetTab.id}: content script unavailable.`
+    );
   }
 }
 
@@ -551,6 +577,10 @@ chrome.runtime.onInstalled.addListener(async () => {
     await chrome.storage.local.set(toSet);
   }
   ensureReconnectAlarm();
+  const openTabs = await listZipCaptionsTabs();
+  for (const tab of openTabs) {
+    await ensureContentScript(tab.id);
+  }
   await connectWebSocket();
 });
 

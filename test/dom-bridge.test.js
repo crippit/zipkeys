@@ -551,3 +551,29 @@ test('blur_active_element blurs non-body activeElement and is a safe no-op other
     true
   );
 });
+
+test('extractDomState detects pipSupported and pipActive from DOM buttons without documentPictureInPicture', () => {
+  const storage = makeStorage({});
+
+  const headerBtn = el('button', { 'data-testid': 'zc-header-pip', 'aria-pressed': 'true' });
+  const headerDoc = el('document', {}, [headerBtn]);
+  headerDoc.fullscreenElement = null;
+  const headerWin = { location: { pathname: '/' } };
+  const headerState = bridge.extractDomState(headerDoc, headerWin, storage);
+  assert.equal(headerState.pipSupported, true);
+  assert.equal(headerState.pipActive, true);
+
+  const openBtn = el('button', { 'data-testid': 'zc-pip-open' });
+  const openDoc = el('document', {}, [openBtn]);
+  openDoc.fullscreenElement = null;
+  const openState = bridge.extractDomState(openDoc, { location: { pathname: '/' } }, storage);
+  assert.equal(openState.pipSupported, true);
+  assert.equal(openState.pipActive, false);
+
+  const returnBtn = el('button', { 'data-testid': 'zc-pip-return' });
+  const returnDoc = el('document', {}, [returnBtn]);
+  returnDoc.fullscreenElement = null;
+  const returnState = bridge.extractDomState(returnDoc, { location: { pathname: '/' } }, storage);
+  assert.equal(returnState.pipSupported, true);
+  assert.equal(returnState.pipActive, true);
+});
