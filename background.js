@@ -7,6 +7,8 @@ const EXTENSION_VERSION = '4.0.0';
 const ZIP_CAPTIONS_URL = 'https://zipcaptions.app/';
 const ZIP_CAPTIONS_MATCH = '*://zipcaptions.app/*';
 const RECONNECT_ALARM = 'ws-keepalive';
+const DEFAULT_POPOUT_WIDTH = 640;
+const DEFAULT_POPOUT_HEIGHT = 320;
 
 const DEFAULT_SETTINGS = {
   companionProtocol: 'ws',
@@ -302,16 +304,37 @@ async function handleBrowserCommand(action, params) {
       if (wantsPopout && currentWin.type !== 'popup') {
         originMap[String(tab.id)] = currentWin.id;
         await setSessionState({ originWindowIdByTab: originMap });
+        const width = Number.isFinite(params.width)
+          ? Math.round(params.width)
+          : DEFAULT_POPOUT_WIDTH;
+        const height = Number.isFinite(params.height)
+          ? Math.round(params.height)
+          : DEFAULT_POPOUT_HEIGHT;
         const createOptions = {
           tabId: tab.id,
           type: 'popup',
           focused: true,
+          width,
+          height,
         };
-        if (Number.isFinite(params.width)) createOptions.width = Math.round(params.width);
-        if (Number.isFinite(params.height)) createOptions.height = Math.round(params.height);
         if (Number.isFinite(params.left)) createOptions.left = Math.round(params.left);
         if (Number.isFinite(params.top)) createOptions.top = Math.round(params.top);
-        await chrome.windows.create(createOptions);
+        const createdWin = await chrome.windows.create(createOptions);
+        if (createdWin && createdWin.id) {
+          if (createdWin.state && createdWin.state !== 'normal') {
+            await chrome.windows.update(createdWin.id, { state: 'normal' });
+          }
+          if (
+            createdWin.state !== 'normal' ||
+            createdWin.width !== width ||
+            createdWin.height !== height
+          ) {
+            const bounds = { width, height };
+            if (Number.isFinite(params.left)) bounds.left = Math.round(params.left);
+            if (Number.isFinite(params.top)) bounds.top = Math.round(params.top);
+            await chrome.windows.update(createdWin.id, bounds);
+          }
+        }
       } else if (wantsDock && currentWin.type === 'popup') {
         const originId = originMap[String(tab.id)];
         let docked = false;
