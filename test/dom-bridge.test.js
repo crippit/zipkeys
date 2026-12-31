@@ -747,3 +747,93 @@ test('stepStartBroadcast handles active, modal accept/decline, tab switch, waiti
   assert.equal(startBtn.clicks, 2);
 });
 
+test('translation_target_language handles NodeList-shaped option collections without Array methods', () => {
+  const app = buildCaptionApp();
+  const storage = makeStorage({});
+  const optionItems = [
+    el('option', { value: 'es' }, [], 'Spanish'),
+    el('option', { value: 'fr' }, [], 'French'),
+  ];
+  const makeNodeList = (items) => {
+    const list = {
+      length: items.length,
+      item(i) {
+        return items[i] || null;
+      },
+      [Symbol.iterator]() {
+        return items[Symbol.iterator]();
+      },
+    };
+    for (let i = 0; i < items.length; i += 1) {
+      list[i] = items[i];
+    }
+    return list;
+  };
+  app.refs.targetLang.querySelectorAll = (selector) => {
+    assert.equal(selector, 'option');
+    const nl = makeNodeList(optionItems);
+    assert.equal(typeof nl.some, 'undefined');
+    return nl;
+  };
+
+  const okRes = bridge.executeDomCommand(
+    app.doc,
+    app.win,
+    storage,
+    'translation_target_language',
+    { language: 'fr' }
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(app.refs.targetLang.value, 'fr');
+  assert.ok(app.refs.targetLang.events.includes('change'));
+
+  const errRes = bridge.executeDomCommand(
+    app.doc,
+    app.win,
+    storage,
+    'translation_target_language',
+    { language: 'de' }
+  );
+  assert.equal(errRes.ok, false);
+  assert.equal(app.refs.targetLang.value, 'fr');
+});
+
+test('extractDomState truncates liveText and liveTranslatedText from end while keeping lastLine from start', () => {
+  const longOrigLine = `ORIG_HEAD_${'a'.repeat(210)}_ORIG_TAIL`;
+  const longOrigLive = `LIVE_HEAD_${'b'.repeat(210)}_LIVE_TAIL`;
+  const longTransLine = `TRLN_HEAD_${'c'.repeat(210)}_TRLN_TAIL`;
+  const longTransLive = `TRLV_HEAD_${'d'.repeat(210)}_TRLV_TAIL`;
+
+  const origPane = el('div', { 'data-testid': 'zc-caption-pane-original' }, [
+    el('app-recognized-text', {}, [
+      el('div', { 'data-testid': 'zc-caption-line' }, [], longOrigLine),
+    ]),
+    el('app-recognized-live-text', {}, [
+      el('div', { class: 'recognized-text live' }, [], longOrigLive),
+    ]),
+  ]);
+
+  const transPane = el('div', { 'data-testid': 'zc-caption-pane-translated' }, [
+    el('app-recognized-text', {}, [
+      el('div', { 'data-testid': 'zc-caption-line' }, [], longTransLine),
+    ]),
+    el('app-recognized-live-text', {}, [
+      el('div', { class: 'recognized-text live' }, [], longTransLive),
+    ]),
+  ]);
+
+  const doc = el('document', {}, [origPane, transPane]);
+  doc.fullscreenElement = null;
+  const win = { location: { pathname: '/' } };
+
+  const state = bridge.extractDomState(doc, win, makeStorage({}));
+  assert.equal(state.liveText.length, bridge.MAX_TEXT_LENGTH);
+  assert.equal(state.liveText, longOrigLive.slice(-bridge.MAX_TEXT_LENGTH));
+  assert.equal(state.liveTranslatedText.length, bridge.MAX_TEXT_LENGTH);
+  assert.equal(state.liveTranslatedText, longTransLive.slice(-bridge.MAX_TEXT_LENGTH));
+  assert.equal(state.lastLine.length, bridge.MAX_TEXT_LENGTH);
+  assert.equal(state.lastLine, longOrigLine.slice(0, bridge.MAX_TEXT_LENGTH));
+  assert.equal(state.lastTranslatedLine.length, bridge.MAX_TEXT_LENGTH);
+  assert.equal(state.lastTranslatedLine, longTransLine.slice(0, bridge.MAX_TEXT_LENGTH));
+});
+

@@ -35,8 +35,8 @@ Key capabilities:
 ## Privacy & Data Use
 
 - **No analytics, tracking, or advertising.**
-- **No external third-party servers.** Communication occurs only between the user's Zip Captions tab and the Companion WebSocket address configured by the user (defaults to `ws://localhost:8082/`).
-- Caption text and status fields are relayed solely to the user's configured Companion instance for live button feedback and variables; nothing is transmitted to Zip Solutions or any cloud service.
+- **No developer-operated or third-party servers.** Communication occurs only between the user's Zip Captions tab and the Companion WebSocket address configured by the user (defaults to `ws://localhost:8082/`).
+- Caption text and status fields are sent only to the user's configured Companion host for live button feedback and variables; whether that traffic stays on a local network or reaches a remote or cloud host depends on the Companion host the user configures. Nothing is sent to Zip Solutions.
 
 ## Assets
 

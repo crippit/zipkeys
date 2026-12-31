@@ -27,5 +27,8 @@ Chrome requires a direct user interaction to open a Document PiP window, enter D
 
 ```bash
 node --test test/dom-bridge.test.js
-node --check background.js content.js lib/dom-bridge.js popup.js
+node --check background.js
+node --check content.js
+node --check lib/dom-bridge.js
+node --check popup.js
 ```

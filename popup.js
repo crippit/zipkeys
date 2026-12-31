@@ -29,6 +29,9 @@ const saveBtn = document.getElementById('save-btn');
 const resetBtn = document.getElementById('reset-btn');
 const formFeedback = document.getElementById('form-feedback');
 
+let statusPollTimer = null;
+let lastRenderedTabsKey = '';
+
 function showFeedback(message, isError = false) {
   formFeedback.textContent = message;
   formFeedback.className = isError ? 'field-error' : 'hint';
@@ -90,26 +93,34 @@ function renderStatus(data) {
     statusDetail.textContent = `Target: ${data.wsUrl}`;
   }
 
-  // Update tab selector
+  // Update tab selector only when tabs or pinned selection change
+  const tabs = data.tabs || [];
   const pinnedValue =
     data.settings && typeof data.settings.pinnedTabId === 'number'
       ? String(data.settings.pinnedTabId)
       : '';
-  tabSelect.textContent = '';
-  const autoOpt = document.createElement('option');
-  autoOpt.value = '';
-  autoOpt.textContent = 'Auto-select best tab';
-  tabSelect.appendChild(autoOpt);
+  const tabsKey = JSON.stringify([
+    pinnedValue,
+    tabs.map((t) => [t.id, t.route, t.title]),
+  ]);
+  if (tabsKey !== lastRenderedTabsKey) {
+    lastRenderedTabsKey = tabsKey;
+    tabSelect.textContent = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = 'Auto-select best tab';
+    tabSelect.appendChild(autoOpt);
 
-  for (const tab of data.tabs || []) {
-    const opt = document.createElement('option');
-    opt.value = String(tab.id);
-    opt.textContent = `[${tab.route}] ${tab.title}`;
-    tabSelect.appendChild(opt);
-  }
-  tabSelect.value = pinnedValue;
-  if (tabSelect.value !== pinnedValue) {
-    tabSelect.value = '';
+    for (const tab of tabs) {
+      const opt = document.createElement('option');
+      opt.value = String(tab.id);
+      opt.textContent = `[${tab.route}] ${tab.title}`;
+      tabSelect.appendChild(opt);
+    }
+    tabSelect.value = pinnedValue;
+    if (tabSelect.value !== pinnedValue) {
+      tabSelect.value = '';
+    }
   }
 }
 
@@ -223,6 +234,41 @@ openAppBtn.addEventListener('click', async () => {
   await refreshStatus(false);
 });
 
+function handleStorageChanged(changes, areaName) {
+  if (
+    areaName === 'session' &&
+    (changes.wsStatus || changes.lastError || changes.boundTabId)
+  ) {
+    refreshStatus(false);
+  } else if (areaName === 'local' && changes.pinnedTabId) {
+    refreshStatus(false);
+  }
+}
+
+function startStatusUpdates() {
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener(handleStorageChanged);
+  }
+  if (statusPollTimer === null) {
+    statusPollTimer = setInterval(() => {
+      refreshStatus(false);
+    }, 2000);
+  }
+}
+
+function stopStatusUpdates() {
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.removeListener(handleStorageChanged);
+  }
+  if (statusPollTimer !== null) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+}
+
+window.addEventListener('pagehide', stopStatusUpdates);
+
 document.addEventListener('DOMContentLoaded', () => {
   refreshStatus(true);
+  startStatusUpdates();
 });

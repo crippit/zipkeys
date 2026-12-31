@@ -7,6 +7,7 @@ const EXTENSION_VERSION = '4.0.0';
 const ZIP_CAPTIONS_URL = 'https://zipcaptions.app/';
 const ZIP_CAPTIONS_MATCH = '*://zipcaptions.app/*';
 const RECONNECT_ALARM = 'ws-keepalive';
+const WS_KEEPALIVE_INTERVAL_MS = 20000;
 const DEFAULT_POPOUT_WIDTH = 640;
 const DEFAULT_POPOUT_HEIGHT = 320;
 
@@ -30,6 +31,9 @@ const ROUTE_PRIORITY = {
 let activeSocket = null;
 let activeSocketUrl = null;
 let isConnecting = false;
+let connectAttemptId = 0;
+let latestForceAttemptId = 0;
+let keepaliveTimerId = null;
 const tabPorts = new Map(); // tabId -> chrome.runtime.Port
 
 function detectRoute(url) {
@@ -136,8 +140,8 @@ async function resolveTargetTab() {
   return ranked[0];
 }
 
-async function collectBrowserState() {
-  const tab = await resolveTargetTab();
+async function collectBrowserState(resolvedTab) {
+  const tab = resolvedTab !== undefined ? resolvedTab : await resolveTargetTab();
   if (!tab) {
     return {
       tabOpen: false,
@@ -197,6 +201,10 @@ function sendJsonToSocket(payload) {
 
 async function pushStateUpdate(partial) {
   if (!partial || typeof partial !== 'object') return;
+  if (Object.keys(partial).length === 0) {
+    sendJsonToSocket({ v: PROTOCOL_VERSION, type: 'state', state: {} });
+    return;
+  }
   const session = await getSessionState();
   const merged = { ...(session.lastDomState || {}), ...partial };
   await setSessionState({ lastDomState: merged });
@@ -236,30 +244,57 @@ async function sendCommandToTab(tabId, message) {
   }
 }
 
-async function pushFullSnapshot() {
-  const browserState = await collectBrowserState();
+async function requestTabState(tabId) {
+  const port = tabPorts.get(tabId);
+  if (port) {
+    try {
+      port.postMessage({ type: 'REQUEST_STATE' });
+      return true;
+    } catch {
+      tabPorts.delete(tabId);
+    }
+  }
+  return sendCommandToTab(tabId, { type: 'REQUEST_STATE' });
+}
+
+async function syncSelectedTabState() {
+  const tab = await resolveTargetTab();
+  const browserState = await collectBrowserState(tab);
   const session = await getSessionState();
-  const merged = { ...(session.lastDomState || {}), ...browserState };
-  await setSessionState({ lastDomState: merged });
+  const nextTabId = tab ? tab.id : null;
+
+  if (nextTabId !== session.boundTabId) {
+    await setSessionState({ boundTabId: nextTabId, lastDomState: browserState });
+    if (tab) {
+      await requestTabState(tab.id);
+    }
+    await pushStateUpdate(browserState);
+    return;
+  }
+
+  await pushStateUpdate(browserState);
+}
+
+async function pushFullSnapshot() {
+  const tab = await resolveTargetTab();
+  const browserState = await collectBrowserState(tab);
+  const session = await getSessionState();
+  const nextTabId = tab ? tab.id : null;
+
+  if (tab && nextTabId !== session.boundTabId) {
+    await setSessionState({ boundTabId: tab.id, lastDomState: browserState });
+    await requestTabState(tab.id);
+    await pushStateUpdate(browserState);
+    return;
+  }
+
+  const merged = tab ? { ...(session.lastDomState || {}), ...browserState } : browserState;
+  await setSessionState({ boundTabId: nextTabId, lastDomState: merged });
   sendJsonToSocket({ v: PROTOCOL_VERSION, type: 'state', state: merged });
   await updateBadge();
 
-  if (browserState.tabOpen) {
-    const tab = await resolveTargetTab();
-    if (tab) {
-      await setSessionState({ boundTabId: tab.id });
-      const port = tabPorts.get(tab.id);
-      if (port) {
-        try {
-          port.postMessage({ type: 'REQUEST_STATE' });
-        } catch {
-          tabPorts.delete(tab.id);
-          await sendCommandToTab(tab.id, { type: 'REQUEST_STATE' });
-        }
-      } else {
-        await sendCommandToTab(tab.id, { type: 'REQUEST_STATE' });
-      }
-    }
+  if (tab) {
+    await requestTabState(tab.id);
   }
 }
 
@@ -555,7 +590,27 @@ async function handleIncomingCompanionMessage(rawData) {
   }
 }
 
+function stopKeepaliveTimer() {
+  if (keepaliveTimerId !== null) {
+    clearInterval(keepaliveTimerId);
+    keepaliveTimerId = null;
+  }
+}
+
+function startKeepaliveTimer(socket) {
+  stopKeepaliveTimer();
+  keepaliveTimerId = setInterval(() => {
+    if (activeSocket !== socket || socket.readyState !== WebSocket.OPEN) {
+      stopKeepaliveTimer();
+      return;
+    }
+    pushStateUpdate({}).catch(() => {});
+  }, WS_KEEPALIVE_INTERVAL_MS);
+}
+
 function closeActiveSocket() {
+  stopKeepaliveTimer();
+  connectAttemptId += 1;
   const sock = activeSocket;
   activeSocket = null;
   activeSocketUrl = null;
@@ -574,8 +629,17 @@ function closeActiveSocket() {
 }
 
 async function connectWebSocket(force = false) {
+  const startAttemptId = connectAttemptId;
+  const forceId = force ? ++latestForceAttemptId : 0;
   const settings = await getSettings();
   const url = buildWsUrl(settings);
+
+  if (force && forceId !== latestForceAttemptId) {
+    return;
+  }
+  if (!force && startAttemptId !== connectAttemptId) {
+    return;
+  }
 
   if (
     !force &&
@@ -592,16 +656,25 @@ async function connectWebSocket(force = false) {
   }
 
   if (isConnecting) return;
+  const attemptId = ++connectAttemptId;
   isConnecting = true;
   activeSocketUrl = url;
   await setSessionState({ wsStatus: 'connecting', lastError: '' });
   await updateBadge();
 
+  if (attemptId !== connectAttemptId) {
+    return;
+  }
+
   let socket;
   try {
     socket = new WebSocket(url);
   } catch (err) {
+    if (attemptId !== connectAttemptId) {
+      return;
+    }
     isConnecting = false;
+    activeSocketUrl = null;
     await setSessionState({ wsStatus: 'error', lastError: err.message });
     await updateBadge();
     return;
@@ -612,7 +685,9 @@ async function connectWebSocket(force = false) {
   socket.onopen = async () => {
     if (activeSocket !== socket) return;
     isConnecting = false;
+    startKeepaliveTimer(socket);
     await setSessionState({ wsStatus: 'connected', lastError: '' });
+    if (activeSocket !== socket) return;
     sendJsonToSocket({
       v: PROTOCOL_VERSION,
       type: 'hello',
@@ -633,6 +708,7 @@ async function connectWebSocket(force = false) {
 
   socket.onclose = async () => {
     if (activeSocket !== socket) return;
+    stopKeepaliveTimer();
     activeSocket = null;
     isConnecting = false;
     await setSessionState({ wsStatus: 'disconnected' });
@@ -739,18 +815,20 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     delete originMap[String(tabId)];
     await setSessionState({ originWindowIdByTab: originMap });
   }
-  await pushStateUpdate(await collectBrowserState());
+  await syncSelectedTabState();
 });
 
 chrome.tabs.onActivated.addListener(async () => {
-  await pushStateUpdate(await collectBrowserState());
+  await syncSelectedTabState();
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'complete') {
-    if (tab && tab.url && tab.url.includes('zipcaptions.app')) {
-      await pushStateUpdate(await collectBrowserState());
-      if (changeInfo.status === 'complete' && detectRoute(tab.url) === 'broadcast') {
+    const isZipTab = Boolean(tab && tab.url && tab.url.includes('zipcaptions.app'));
+    const session = await getSessionState();
+    if (isZipTab || session.boundTabId === tabId) {
+      await syncSelectedTabState();
+      if (isZipTab && changeInfo.status === 'complete' && detectRoute(tab.url) === 'broadcast') {
         await dispatchPendingBroadcastStart(tabId);
       }
     }
@@ -758,7 +836,15 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.windows.onFocusChanged.addListener(async () => {
-  await pushStateUpdate(await collectBrowserState());
+  await syncSelectedTabState();
+});
+
+chrome.windows.onBoundsChanged.addListener(async (win) => {
+  const target = await resolveTargetTab();
+  if (!target || (win && typeof win.id === 'number' && target.windowId !== win.id)) {
+    return;
+  }
+  await pushStateUpdate(await collectBrowserState(target));
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
