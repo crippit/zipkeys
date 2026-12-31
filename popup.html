@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Zip Captions Companion Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <img src="icons/48.png" alt="" width="24" height="24" class="logo">
+    <div>
+      <h1>Zip Captions Bridge</h1>
+      <p class="subtitle">Bitfocus Companion v4.0</p>
+    </div>
+  </header>
+
+  <section class="card" aria-labelledby="status-heading">
+    <h2 id="status-heading" class="visually-hidden">Connection Status</h2>
+    <div class="status-row">
+      <span id="status-badge" class="badge badge-disconnected">
+        <span id="status-icon" aria-hidden="true">●</span>
+        <span id="status-label">Disconnected</span>
+      </span>
+      <button id="reconnect-btn" type="button" class="btn btn-secondary btn-sm">Reconnect</button>
+    </div>
+    <p id="status-detail" class="hint" role="status" aria-live="polite">Checking connection...</p>
+  </section>
+
+  <section class="card" aria-labelledby="tab-heading">
+    <h2 id="tab-heading">Target Tab</h2>
+    <div class="field">
+      <label for="tab-select">Zip Captions tab</label>
+      <select id="tab-select" name="pinnedTabId" aria-describedby="tab-help">
+        <option value="">Auto-select best tab</option>
+      </select>
+      <p id="tab-help" class="hint">Auto-select prefers Captions (/) and Broadcast (/stream) tabs over Settings or Viewer tabs.</p>
+    </div>
+    <div class="button-row">
+      <button id="focus-tab-btn" type="button" class="btn btn-secondary">Focus Tab</button>
+      <button id="open-app-btn" type="button" class="btn btn-secondary">Open App</button>
+    </div>
+  </section>
+
+  <form id="settings-form" class="card" aria-labelledby="settings-heading" novalidate>
+    <h2 id="settings-heading">Companion Server</h2>
+
+    <fieldset class="protocol-group">
+      <legend>Protocol</legend>
+      <div class="radio-row">
+        <label class="radio-label" for="proto-ws">
+          <input id="proto-ws" type="radio" name="companionProtocol" value="ws" checked>
+          <span>ws:// (Local / LAN)</span>
+        </label>
+        <label class="radio-label" for="proto-wss">
+          <input id="proto-wss" type="radio" name="companionProtocol" value="wss">
+          <span>wss:// (TLS)</span>
+        </label>
+      </div>
+    </fieldset>
+
+    <div class="field">
+      <label for="host-input">Host or IP address</label>
+      <input
+        id="host-input"
+        name="companionHost"
+        type="text"
+        required
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        enterkeyhint="next"
+        aria-describedby="host-help host-error"
+        placeholder="localhost"
+      >
+      <p id="host-help" class="hint">Use <code>localhost</code> on the same PC, or your CompanionPi LAN IP.</p>
+      <p id="host-error" class="field-error" role="alert" hidden></p>
+    </div>
+
+    <div class="field">
+      <label for="port-input">Port</label>
+      <input
+        id="port-input"
+        name="companionPort"
+        type="text"
+        inputmode="numeric"
+        required
+        pattern="\d{4,5}"
+        enterkeyhint="done"
+        aria-describedby="port-help port-error"
+        placeholder="8082"
+      >
+      <p id="port-help" class="hint">Must match the Companion module WebSocket port (1024–65535).</p>
+      <p id="port-error" class="field-error" role="alert" hidden></p>
+    </div>
+
+    <div class="button-row">
+      <button id="save-btn" type="submit" class="btn btn-primary">Save &amp; Reconnect</button>
+      <button id="reset-btn" type="button" class="btn btn-secondary">Reset</button>
+    </div>
+    <p id="form-feedback" class="hint" role="status" aria-live="polite" hidden></p>
+  </form>
+
+  <script src="popup.js"></script>
+</body>
+</html>
