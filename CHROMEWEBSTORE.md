@@ -18,7 +18,8 @@ Key capabilities:
 - Switch Document Picture-in-Picture feed content (original, translated, or split) and return captions to the main window.
 - Adjust text size, line height, history length, and text flow direction.
 - Manage your Zip Captions browser tab and window: focus, open, reload, navigate views, toggle window fullscreen, or pop captions out into a clean window.
-- View live status feedback in Companion, including recognition state, active captions (original and translated separately), translation model download status, Picture-in-Picture state, OBS indicator, and broadcast join code.
+- View live status feedback in Companion, including recognition state, live audio level meter, active captions (original and translated separately), translation model download status, Picture-in-Picture state, OBS indicator, broadcast join code, and connected viewer count.
+- Start, toggle, or end Zip Captions broadcasts (including room selection and join-code control).
 - Configure Companion protocol (`ws` or `wss`), host/IP, port, and pinned tab directly from the extension toolbar popup.
 
 ## Permissions Justification
@@ -47,5 +48,5 @@ Key capabilities:
 
 ## Version History
 
-- **4.0.0 (2026-12-30):** Updated for Zip Captions v0.6.x (`data-testid` selectors, Play/Pause fix, Clear Screen, live Translation controls & status, Document PiP observers & feed switch, Display & Window controls, split-pane telemetry). Added toolbar popup for Companion Host/Port/Protocol and tab pinning, plus reliable automatic reconnection.
+- **4.0.0 (2026-12-30):** Updated for Zip Captions v0.6.x (`data-testid` selectors, Play/Pause fix, Clear Screen, live Translation controls & status, Document PiP observers & feed switch, Start/Toggle/End Broadcast & viewer count, 10 Hz live audio level meter, Display & Window controls, split-pane telemetry). Added toolbar popup for Companion Host/Port/Protocol and tab pinning, `"scripting"` auto-injection, plus reliable automatic reconnection.
 - **3.0 (2025-06-25):** Added caption word sync and basic running/stopped feedback.

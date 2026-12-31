@@ -34,7 +34,9 @@ let isConnecting = false;
 let connectAttemptId = 0;
 let latestForceAttemptId = 0;
 let keepaliveTimerId = null;
+let latestAudioLevel = 0;
 const tabPorts = new Map(); // tabId -> chrome.runtime.Port
+const dispatchingBroadcastTabs = new Set(); // in-flight guard against duplicate dispatch
 
 function detectRoute(url) {
   try {
@@ -78,6 +80,7 @@ async function getSessionState() {
     boundTabId: null,
     originWindowIdByTab: {},
     pendingBroadcastStart: null,
+    activeBroadcastTabId: null,
   });
 }
 
@@ -116,6 +119,15 @@ async function resolveTargetTab() {
   if (settings.pinnedTabId !== null) {
     const pinned = tabs.find((t) => t.id === settings.pinnedTabId);
     if (pinned) return pinned;
+  }
+
+  const session = await getSessionState();
+  if (typeof session.activeBroadcastTabId === 'number') {
+    const bcastTab = tabs.find((t) => t.id === session.activeBroadcastTabId);
+    if (bcastTab && detectRoute(bcastTab.url) === 'broadcast') {
+      return bcastTab;
+    }
+    await setSessionState({ activeBroadcastTabId: null });
   }
 
   let focusedWindowId = null;
@@ -205,6 +217,9 @@ async function pushStateUpdate(partial) {
     sendJsonToSocket({ v: PROTOCOL_VERSION, type: 'state', state: {} });
     return;
   }
+  if (typeof partial.audioLevel === 'number') {
+    latestAudioLevel = Math.max(0, Math.min(100, Math.round(partial.audioLevel)));
+  }
   const session = await getSessionState();
   const merged = { ...(session.lastDomState || {}), ...partial };
   await setSessionState({ lastDomState: merged });
@@ -264,6 +279,7 @@ async function syncSelectedTabState() {
   const nextTabId = tab ? tab.id : null;
 
   if (nextTabId !== session.boundTabId) {
+    latestAudioLevel = 0;
     await setSessionState({ boundTabId: nextTabId, lastDomState: browserState });
     if (tab) {
       await requestTabState(tab.id);
@@ -282,13 +298,19 @@ async function pushFullSnapshot() {
   const nextTabId = tab ? tab.id : null;
 
   if (tab && nextTabId !== session.boundTabId) {
+    latestAudioLevel = 0;
     await setSessionState({ boundTabId: tab.id, lastDomState: browserState });
     await requestTabState(tab.id);
     await pushStateUpdate(browserState);
     return;
   }
 
-  const merged = tab ? { ...(session.lastDomState || {}), ...browserState } : browserState;
+  if (!tab) {
+    latestAudioLevel = 0;
+  }
+  const merged = tab
+    ? { ...(session.lastDomState || {}), ...browserState, audioLevel: latestAudioLevel }
+    : browserState;
   await setSessionState({ boundTabId: nextTabId, lastDomState: merged });
   sendJsonToSocket({ v: PROTOCOL_VERSION, type: 'state', state: merged });
   await updateBadge();
@@ -452,6 +474,23 @@ async function handleBrowserCommand(action, params) {
       return true;
     }
 
+    case 'broadcast_end': {
+      const activeTab = await resolveTargetTab();
+      await setSessionState({
+        pendingBroadcastStart: null,
+        activeBroadcastTabId: null,
+      });
+      if (activeTab) {
+        await sendCommandToTab(activeTab.id, {
+          v: PROTOCOL_VERSION,
+          type: 'command',
+          action: 'broadcast_end',
+          params,
+        });
+      }
+      return true;
+    }
+
     case 'broadcast_start':
     case 'broadcast_toggle': {
       const session = await getSessionState();
@@ -461,6 +500,10 @@ async function handleBrowserCommand(action, params) {
 
       if (action === 'broadcast_toggle' && isBroadcasting) {
         const activeTab = await resolveTargetTab();
+        await setSessionState({
+          pendingBroadcastStart: null,
+          activeBroadcastTabId: null,
+        });
         if (activeTab) {
           await sendCommandToTab(activeTab.id, {
             v: PROTOCOL_VERSION,
@@ -489,6 +532,7 @@ async function handleBrowserCommand(action, params) {
       if (!tab) {
         tab = await chrome.tabs.create({ url: targetUrl, active: true });
         await setSessionState({
+          activeBroadcastTabId: tab.id,
           pendingBroadcastStart: {
             tabId: tab.id,
             params,
@@ -500,6 +544,7 @@ async function handleBrowserCommand(action, params) {
       }
 
       if (detectRoute(tab.url) === 'broadcast') {
+        await setSessionState({ activeBroadcastTabId: tab.id });
         await sendCommandToTab(tab.id, {
           v: PROTOCOL_VERSION,
           type: 'command',
@@ -508,6 +553,7 @@ async function handleBrowserCommand(action, params) {
         });
       } else {
         await setSessionState({
+          activeBroadcastTabId: tab.id,
           pendingBroadcastStart: {
             tabId: tab.id,
             params,
@@ -527,23 +573,29 @@ async function handleBrowserCommand(action, params) {
 
 async function dispatchPendingBroadcastStart(tabId) {
   if (typeof tabId !== 'number') return;
-  const session = await getSessionState();
-  const pending = session.pendingBroadcastStart;
-  if (!pending) return;
+  if (dispatchingBroadcastTabs.has(tabId)) return;
+  dispatchingBroadcastTabs.add(tabId);
+  try {
+    const session = await getSessionState();
+    const pending = session.pendingBroadcastStart;
+    if (!pending) return;
 
-  if (Date.now() >= pending.expiresAt) {
+    if (Date.now() >= pending.expiresAt) {
+      await setSessionState({ pendingBroadcastStart: null });
+      return;
+    }
+    if (pending.tabId !== tabId) return;
+
     await setSessionState({ pendingBroadcastStart: null });
-    return;
+    await sendCommandToTab(tabId, {
+      v: PROTOCOL_VERSION,
+      type: 'command',
+      action: 'broadcast_start',
+      params: pending.params || {},
+    });
+  } finally {
+    dispatchingBroadcastTabs.delete(tabId);
   }
-  if (pending.tabId !== tabId) return;
-
-  await setSessionState({ pendingBroadcastStart: null });
-  await sendCommandToTab(tabId, {
-    v: PROTOCOL_VERSION,
-    type: 'command',
-    action: 'broadcast_start',
-    params: pending.params || {},
-  });
 }
 
 async function handleIncomingCompanionMessage(rawData) {
@@ -783,6 +835,7 @@ chrome.runtime.onConnect.addListener((port) => {
     }
     if (msg.type === 'AUDIO_LEVEL' && typeof msg.audioLevel === 'number') {
       const clamped = Math.max(0, Math.min(100, Math.round(msg.audioLevel)));
+      latestAudioLevel = clamped;
       sendJsonToSocket({
         v: PROTOCOL_VERSION,
         type: 'state',
@@ -810,10 +863,20 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     await chrome.storage.local.set({ pinnedTabId: null });
   }
   const session = await getSessionState();
+  const patch = {};
   if (session.originWindowIdByTab && session.originWindowIdByTab[String(tabId)] !== undefined) {
     const originMap = { ...session.originWindowIdByTab };
     delete originMap[String(tabId)];
-    await setSessionState({ originWindowIdByTab: originMap });
+    patch.originWindowIdByTab = originMap;
+  }
+  if (session.activeBroadcastTabId === tabId) {
+    patch.activeBroadcastTabId = null;
+  }
+  if (session.pendingBroadcastStart && session.pendingBroadcastStart.tabId === tabId) {
+    patch.pendingBroadcastStart = null;
+  }
+  if (Object.keys(patch).length > 0) {
+    await setSessionState(patch);
   }
   await syncSelectedTabState();
 });

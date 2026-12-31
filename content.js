@@ -224,6 +224,9 @@
           runStartBroadcastLoop(cmd.params);
           return;
         }
+        if (cmd.action === 'broadcast_end') {
+          cancelStartBroadcastLoop();
+        }
         bridge.executeDomCommand(document, window, window.localStorage, cmd.action, cmd.params);
         setTimeout(() => reportState(false), 50);
         setTimeout(() => reportState(false), 200);
@@ -286,6 +289,10 @@
       runStartBroadcastLoop(cmd.params);
       sendResponse({ ok: true, pending: true });
       return false;
+    }
+
+    if (cmd.action === 'broadcast_end') {
+      cancelStartBroadcastLoop();
     }
 
     const result = bridge.executeDomCommand(
