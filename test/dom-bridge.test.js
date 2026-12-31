@@ -577,3 +577,173 @@ test('extractDomState detects pipSupported and pipActive from DOM buttons withou
   assert.equal(returnState.pipSupported, true);
   assert.equal(returnState.pipActive, true);
 });
+
+test('extractAudioLevel parses gradient stops, negative lower stop, rgb colors, data attribute, and unset', () => {
+  const makeDoc = (buttons) => {
+    const doc = el('document', {}, buttons);
+    doc.fullscreenElement = null;
+    return doc;
+  };
+
+  const standard = el('button', {
+    'data-testid': 'zc-recog-audio-enable',
+    style: 'background-image: linear-gradient(to top, darkblue, darkblue 55%, transparent 65%, transparent);',
+  });
+  assert.equal(bridge.extractAudioLevel(makeDoc([standard])), 60);
+
+  const negativeStop = el('button', {
+    'data-testid': 'zc-recog-audio-enable',
+  });
+  negativeStop.style = {
+    backgroundImage:
+      'linear-gradient(to top, rgb(0, 0, 139), rgb(0, 0, 139) -2%, transparent 8%, transparent)',
+  };
+  assert.equal(bridge.extractAudioLevel(makeDoc([negativeStop])), 3);
+
+  const unsetBtn = el('button', {
+    'data-testid': 'zc-recog-audio-enable',
+    style: 'background-image: unset;',
+  });
+  assert.equal(bridge.extractAudioLevel(makeDoc([unsetBtn])), 0);
+
+  const dataAttrBtn = el('button', {
+    'data-testid': 'zc-share-end',
+    'data-audio-level': '74',
+    style: 'background-image: unset;',
+  });
+  assert.equal(bridge.extractAudioLevel(makeDoc([dataAttrBtn])), 74);
+
+  // Uses max across both buttons when present
+  assert.equal(bridge.extractAudioLevel(makeDoc([standard, dataAttrBtn])), 74);
+
+  // extractDomState returns 0 when recognition is stopped and not broadcasting
+  const stoppedApp = buildCaptionApp({
+    micTestId: 'zc-recog-audio-enable',
+    micIcon: 'heroMicrophoneSlash',
+    micClass: 'btn btn-circle btn-accent',
+  });
+  stoppedApp.refs.micBtn.style = {
+    backgroundImage: 'linear-gradient(to top, darkblue, darkblue 45%, transparent 55%, transparent)',
+  };
+  const stoppedState = bridge.extractDomState(stoppedApp.doc, stoppedApp.win, makeStorage({}));
+  assert.equal(stoppedState.audioLevel, 0);
+
+  // extractDomState returns live audioLevel when running
+  const runningApp = buildCaptionApp({
+    micTestId: 'zc-recog-audio-enable',
+    micIcon: 'heroMicrophone',
+    micClass: 'btn btn-circle',
+    drawerPresent: true,
+  });
+  runningApp.refs.micBtn.style = {
+    backgroundImage: 'linear-gradient(to top, darkblue, darkblue 45%, transparent 55%, transparent)',
+  };
+  const runningState = bridge.extractDomState(runningApp.doc, runningApp.win, makeStorage({}));
+  assert.equal(runningState.audioLevel, 50);
+});
+
+test('extractBroadcastViewers parses integer peer count chip', () => {
+  const doc = el('document', {}, [
+    el('button', { 'data-testid': 'zc-share-end' }),
+    el('app-connected-peer-count-chip', {}, [
+      el('div', { class: 'badge badge-success' }, [], 'Connected viewers: 28'),
+    ]),
+  ]);
+  doc.fullscreenElement = null;
+  assert.equal(bridge.extractBroadcastViewers(doc), 28);
+  const state = bridge.extractDomState(doc, { location: { pathname: '/stream' } }, makeStorage({}));
+  assert.equal(state.broadcastActive, true);
+  assert.equal(state.broadcastViewers, 28);
+});
+
+test('stepStartBroadcast handles active, modal accept/decline, tab switch, waiting, rooms, and join code', () => {
+  const win = {
+    Event: class FakeEvent {
+      constructor(type, opts) {
+        this.type = type;
+        this.bubbles = Boolean(opts && opts.bubbles);
+      }
+    },
+  };
+
+  // Already active
+  const activeDoc = el('document', {}, [el('button', { 'data-testid': 'zc-share-end' })]);
+  assert.deepEqual(bridge.stepStartBroadcast(activeDoc, win, {}), { status: 'already_active' });
+
+  // Peer consent modal: decline vs auto-accept
+  const rememberCb = el('input', { type: 'checkbox' });
+  const acceptBtn = el('button', { 'data-testid': 'zc-share-accept' });
+  const modalDoc = el('document', {}, [
+    el('app-accept-peer-connections-modal', {}, [rememberCb, acceptBtn]),
+  ]);
+  assert.equal(
+    bridge.stepStartBroadcast(modalDoc, win, { autoAcceptModal: false }).status,
+    'error'
+  );
+  assert.equal(bridge.stepStartBroadcast(modalDoc, win, { autoAcceptModal: true }).status, 'accepted_modal');
+  assert.equal(rememberCb.checked, true);
+  assert.equal(acceptBtn.clicks, 1);
+
+  // Switch tab when form not mounted yet
+  const shareTab = el('input', { 'data-testid': 'zc-share-tab-share', type: 'radio' });
+  const tabDoc = el('document', {}, [shareTab]);
+  assert.deepEqual(bridge.stepStartBroadcast(tabDoc, win, {}), { status: 'switched_tab' });
+  assert.equal(shareTab.clicks, 1);
+
+  // Disabled start button -> waiting
+  const disabledBtn = el('button', { 'data-testid': 'zc-share-start-broadcast', disabled: '' });
+  disabledBtn.disabled = true;
+  assert.deepEqual(bridge.stepStartBroadcast(el('document', {}, [disabledBtn]), win, {}), {
+    status: 'waiting',
+  });
+
+  // Specific room selection & join code configuration
+  const roomSelect = el('select', { 'data-testid': 'zc-share-start', value: 'null' }, [
+    el('option', { value: 'null' }, [], 'Anonymous'),
+    el('option', { value: 'studio-a' }, [], 'STUDIO-A (static)'),
+    el('option', { value: 'hall-b' }, [], 'HALL-B'),
+  ]);
+  const joinCb = el('input', { 'data-testid': 'zc-share-join-code-required', type: 'checkbox' });
+  const startBtn = el('button', { 'data-testid': 'zc-share-start-broadcast' });
+  const formDoc = el('document', {}, [roomSelect, joinCb, startBtn]);
+
+  // Room not loaded yet -> waiting, final attempt -> error
+  assert.deepEqual(
+    bridge.stepStartBroadcast(formDoc, win, { roomMode: 'specific', roomId: 'missing-room' }),
+    { status: 'waiting' }
+  );
+  assert.equal(
+    bridge.stepStartBroadcast(formDoc, win, {
+      roomMode: 'specific',
+      roomId: 'missing-room',
+      _finalAttempt: true,
+    }).status,
+    'error'
+  );
+
+  // Room found -> selects room, checks join code, submits
+  assert.deepEqual(
+    bridge.stepStartBroadcast(formDoc, win, {
+      roomMode: 'specific',
+      roomId: 'STUDIO-A',
+      requireJoinCode: 'require',
+    }),
+    { status: 'started' }
+  );
+  assert.equal(roomSelect.value, 'studio-a');
+  assert.ok(roomSelect.events.includes('change'));
+  assert.equal(joinCb.checked, true);
+  assert.equal(startBtn.clicks, 1);
+
+  // Anonymous room & disable join code via executeDomCommand
+  const execRes = bridge.executeDomCommand(formDoc, win, makeStorage({}), 'broadcast_start', {
+    roomMode: 'anonymous',
+    requireJoinCode: 'none',
+  });
+  assert.equal(execRes.ok, true);
+  assert.equal(execRes.status, 'started');
+  assert.equal(roomSelect.selectedIndex, 0);
+  assert.equal(joinCb.checked, false);
+  assert.equal(startBtn.clicks, 2);
+});
+

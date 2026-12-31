@@ -73,6 +73,7 @@ async function getSessionState() {
     lastDomState: {},
     boundTabId: null,
     originWindowIdByTab: {},
+    pendingBroadcastStart: null,
   });
 }
 
@@ -146,10 +147,12 @@ async function collectBrowserState() {
       isPopout: false,
       captionState: 'unknown',
       recognitionError: '',
+      audioLevel: 0,
       pipActive: false,
       broadcastActive: false,
       broadcastRoomId: '',
       broadcastJoinCode: '',
+      broadcastViewers: 0,
       obsStatus: 'none',
       lastWord: '',
       liveText: '',
@@ -414,9 +417,98 @@ async function handleBrowserCommand(action, params) {
       return true;
     }
 
+    case 'broadcast_start':
+    case 'broadcast_toggle': {
+      const session = await getSessionState();
+      const isBroadcasting = Boolean(
+        session.lastDomState && session.lastDomState.broadcastActive
+      );
+
+      if (action === 'broadcast_toggle' && isBroadcasting) {
+        const activeTab = await resolveTargetTab();
+        if (activeTab) {
+          await sendCommandToTab(activeTab.id, {
+            v: PROTOCOL_VERSION,
+            type: 'command',
+            action: 'broadcast_end',
+            params: { confirm: params.confirm !== false },
+          });
+        }
+        return true;
+      }
+
+      if (action === 'broadcast_start' && isBroadcasting) {
+        return true;
+      }
+
+      let targetUrl = 'https://zipcaptions.app/stream?tabIndex=1';
+      if (
+        params.roomMode === 'specific' &&
+        typeof params.roomId === 'string' &&
+        params.roomId.trim()
+      ) {
+        targetUrl += `&room=${encodeURIComponent(params.roomId.trim())}`;
+      }
+
+      let tab = await resolveTargetTab();
+      if (!tab) {
+        tab = await chrome.tabs.create({ url: targetUrl, active: true });
+        await setSessionState({
+          pendingBroadcastStart: {
+            tabId: tab.id,
+            params,
+            expiresAt: Date.now() + 15000,
+          },
+        });
+        await pushStateUpdate(await collectBrowserState());
+        return true;
+      }
+
+      if (detectRoute(tab.url) === 'broadcast') {
+        await sendCommandToTab(tab.id, {
+          v: PROTOCOL_VERSION,
+          type: 'command',
+          action: 'broadcast_start',
+          params,
+        });
+      } else {
+        await setSessionState({
+          pendingBroadcastStart: {
+            tabId: tab.id,
+            params,
+            expiresAt: Date.now() + 15000,
+          },
+        });
+        await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
+        await pushStateUpdate(await collectBrowserState());
+      }
+      return true;
+    }
+
     default:
       return false;
   }
+}
+
+async function dispatchPendingBroadcastStart(tabId) {
+  if (typeof tabId !== 'number') return;
+  const session = await getSessionState();
+  const pending = session.pendingBroadcastStart;
+  if (!pending) return;
+
+  if (Date.now() >= pending.expiresAt) {
+    await setSessionState({ pendingBroadcastStart: null });
+    return;
+  }
+  if (pending.tabId !== tabId) return;
+
+  await setSessionState({ pendingBroadcastStart: null });
+  await sendCommandToTab(tabId, {
+    v: PROTOCOL_VERSION,
+    type: 'command',
+    action: 'broadcast_start',
+    params: pending.params || {},
+  });
 }
 
 async function handleIncomingCompanionMessage(rawData) {
@@ -600,6 +692,7 @@ chrome.runtime.onConnect.addListener((port) => {
   const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
   if (tabId !== null) {
     tabPorts.set(tabId, port);
+    dispatchPendingBroadcastStart(tabId).catch(() => {});
   }
 
   ensureReconnectAlarm();
@@ -610,6 +703,15 @@ chrome.runtime.onConnect.addListener((port) => {
     const target = await resolveTargetTab();
     // Only forward state updates from the currently selected/bound Zip Captions tab
     if (target && tabId !== null && target.id !== tabId) {
+      return;
+    }
+    if (msg.type === 'AUDIO_LEVEL' && typeof msg.audioLevel === 'number') {
+      const clamped = Math.max(0, Math.min(100, Math.round(msg.audioLevel)));
+      sendJsonToSocket({
+        v: PROTOCOL_VERSION,
+        type: 'state',
+        state: { audioLevel: clamped },
+      });
       return;
     }
     if (msg.type === 'STATE_DELTA' && msg.payload) {
@@ -644,10 +746,13 @@ chrome.tabs.onActivated.addListener(async () => {
   await pushStateUpdate(await collectBrowserState());
 });
 
-chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'complete') {
     if (tab && tab.url && tab.url.includes('zipcaptions.app')) {
       await pushStateUpdate(await collectBrowserState());
+      if (changeInfo.status === 'complete' && detectRoute(tab.url) === 'broadcast') {
+        await dispatchPendingBroadcastStart(tabId);
+      }
     }
   }
 });

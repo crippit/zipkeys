@@ -19,6 +19,10 @@
   let debounceTimerId = null;
   let pipObserver = null;
   let observedPipWindow = null;
+  let pendingAudioPeak = 0;
+  let lastSentAudioLevel = 0;
+  let audioSampleTick = 0;
+  let broadcastStartTimerId = null;
 
   function safePostMessage(message) {
     if (!port) return;
@@ -49,12 +53,97 @@
   function reportState(forceFull = false) {
     try {
       const nextState = bridge.extractDomState(document, window, window.localStorage);
+      if (typeof nextState.audioLevel === 'number') {
+        lastSentAudioLevel = nextState.audioLevel;
+        pendingAudioPeak = Math.max(pendingAudioPeak, nextState.audioLevel);
+      }
       const payload = diffState(nextState, forceFull);
       if (payload) {
         safePostMessage({ type: 'STATE_DELTA', payload });
       }
     } catch (err) {
       console.warn('Zip Captions Companion Bridge: State read failed:', err.message);
+    }
+  }
+
+  function cancelStartBroadcastLoop() {
+    if (broadcastStartTimerId !== null) {
+      clearTimeout(broadcastStartTimerId);
+      broadcastStartTimerId = null;
+    }
+  }
+
+  function runStartBroadcastLoop(params) {
+    cancelStartBroadcastLoop();
+    const maxAttempts = 50;
+    let attempt = 0;
+
+    const tick = () => {
+      broadcastStartTimerId = null;
+      const result = bridge.stepStartBroadcast(document, window, {
+        ...(params || {}),
+        _finalAttempt: attempt >= maxAttempts - 1,
+      });
+
+      if (result.status === 'started') {
+        setTimeout(() => reportState(false), 120);
+        setTimeout(() => reportState(false), 450);
+        return;
+      }
+      if (result.status === 'already_active') {
+        reportState(false);
+        return;
+      }
+      if (result.status === 'error') {
+        console.warn('Zip Captions Companion Bridge: Start broadcast failed:', result.error);
+        reportState(false);
+        return;
+      }
+
+      attempt += 1;
+      if (attempt < maxAttempts) {
+        broadcastStartTimerId = setTimeout(tick, 200);
+      }
+    };
+
+    tick();
+  }
+
+  function sampleAudioMeter() {
+    const active = Boolean(
+      lastReportedState &&
+        (lastReportedState.captionState === 'running' || lastReportedState.broadcastActive)
+    );
+    if (!active) {
+      pendingAudioPeak = 0;
+      audioSampleTick = 0;
+      if (lastSentAudioLevel !== 0) {
+        lastSentAudioLevel = 0;
+        if (lastReportedState) {
+          lastReportedState.audioLevel = 0;
+        }
+        safePostMessage({ type: 'AUDIO_LEVEL', audioLevel: 0 });
+      }
+      return;
+    }
+
+    const level = bridge.extractAudioLevel(document);
+    if (level > pendingAudioPeak) {
+      pendingAudioPeak = level;
+    }
+
+    audioSampleTick += 1;
+    if (audioSampleTick >= 2) {
+      audioSampleTick = 0;
+      const nextLevel = pendingAudioPeak;
+      pendingAudioPeak = 0;
+      if (nextLevel !== lastSentAudioLevel) {
+        lastSentAudioLevel = nextLevel;
+        if (lastReportedState) {
+          lastReportedState.audioLevel = nextLevel;
+        }
+        safePostMessage({ type: 'AUDIO_LEVEL', audioLevel: nextLevel });
+      }
     }
   }
 
@@ -131,6 +220,10 @@
       }
       const cmd = bridge.normalizeCommandMessage(msg);
       if (cmd) {
+        if (cmd.action === 'broadcast_start') {
+          runStartBroadcastLoop(cmd.params);
+          return;
+        }
         bridge.executeDomCommand(document, window, window.localStorage, cmd.action, cmd.params);
         setTimeout(() => reportState(false), 50);
         setTimeout(() => reportState(false), 200);
@@ -172,6 +265,9 @@
     window.addEventListener('popstate', () => scheduleStateSync());
     window.addEventListener('storage', () => scheduleStateSync());
 
+    // Peak-hold audio meter sampling (50ms read / ~10 Hz send) without observing style mutations
+    setInterval(sampleAudioMeter, 50);
+
     // Periodic lightweight diff catches Angular SPA navigation or localStorage writes without DOM mutations
     setInterval(() => reportState(false), 1000);
   }
@@ -185,6 +281,12 @@
 
     const cmd = bridge.normalizeCommandMessage(request);
     if (!cmd) return false;
+
+    if (cmd.action === 'broadcast_start') {
+      runStartBroadcastLoop(cmd.params);
+      sendResponse({ ok: true, pending: true });
+      return false;
+    }
 
     const result = bridge.executeDomCommand(
       document,

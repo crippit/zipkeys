@@ -7,7 +7,7 @@ Chrome Extension (Manifest V3) bridge between **Bitfocus Companion** (`bitfocus/
 - **Zip Captions v0.6.x support:**
   - Language-agnostic controls using `data-testid` selectors (works in all 11 UI languages, both Web Speech and Azure).
   - Fixed Play/Pause resume (`heroPlayPause`).
-  - Added **Clear Screen**, **Translation** controls (enable, mode, 17 target languages, split orientation, swap panes), **Document PiP** feed switching and return-to-window, **Display** adjustments (text size, line height, history lines, text flow), and **End Broadcast**.
+  - Added **Clear Screen**, **Translation** controls (enable, mode, 17 target languages, split orientation, swap panes), **Document PiP** feed switching and return-to-window, **Display** adjustments (text size, line height, history lines, text flow), **Start / Toggle / End Broadcast** (with room selection and join-code control), and **Live Audio Level** sampling (~10 Hz peak-hold VU meter telemetry).
   - **Document PiP–aware observers:** Keeps streaming live captions and model download status even while captions float in the Document PiP window.
   - **Split-pane caption telemetry:** Tracks original and translated captions separately while stripping language badges and skipping pending `…` placeholders.
   - **4-state recognition status:** `running`, `paused`, `stopped`, and `error`.
