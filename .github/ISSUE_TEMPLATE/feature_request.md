@@ -6,6 +6,7 @@ labels: ''
 assignees: ''
 
 ---
+**IF YOU'RE LOOKING FOR GENERAL SUPPORT - PLEASE VISIT THE [_DISCUSSIONS_ TAB](https://github.com/crippit/zipkeys/discussions)**
 
 **Is your feature request related to a problem? Please describe.**
 A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
