@@ -2,12 +2,6 @@
 
 Chrome Extension (Manifest V3) bridge between **Bitfocus Companion** (`bitfocus/companion-module-zipsolutions-zipcaptions`) and [Zip Captions](https://zipcaptions.app).
 
-![Live Control](https://github.com/crippit/zipkeys/blob/main/images/01-screenshot-live-control-1280x800.png)
-![Picture in Picture Control](https://github.com/crippit/zipkeys/blob/main/images/02-screenshot-popup-setup-1280x800.png)
-![Translation Control](https://github.com/crippit/zipkeys/blob/main/images/03-screenshot-translation-split-1280x800.png)
-![Picture in Picture Display](https://github.com/crippit/zipkeys/blob/main/images/04-screenshot-pip-display-1280x800.png)
-![Broadcast Control](https://github.com/crippit/zipkeys/blob/main/images/05-screenshot-broadcast-feedback-1280x800.png)
-
 ## What's New in v4.0.0
 
 - **Zip Captions v0.6.x support:**
@@ -24,6 +18,13 @@ Chrome Extension (Manifest V3) bridge between **Bitfocus Companion** (`bitfocus/
   - Programmatic **Window Fullscreen**, **Chromeless Popout / Dock**, **Focus / Open** (restoring minimized windows and optionally blurring active inputs for hotkey prep), **Navigate**, and **Reload Tab** controls.
   - Resilient MV3 reconnection using `chrome.alarms` and `chrome.storage`.
 - **Protocol v2 with backward compatibility:** Speaks structured v2 JSON while continuing to accept legacy `TOGGLE_LISTEN` and `PLAY_PAUSE` commands from Companion v1.1.0.
+
+![Live Control](https://github.com/crippit/zipkeys/blob/main/images/01-screenshot-live-control-1280x800.png)
+![Picture in Picture Control](https://github.com/crippit/zipkeys/blob/main/images/02-screenshot-popup-setup-1280x800.png)
+![Translation Control](https://github.com/crippit/zipkeys/blob/main/images/03-screenshot-translation-split-1280x800.png)
+![Picture in Picture Display](https://github.com/crippit/zipkeys/blob/main/images/04-screenshot-pip-display-1280x800.png)
+![Broadcast Control](https://github.com/crippit/zipkeys/blob/main/images/05-screenshot-broadcast-feedback-1280x800.png)
+
 
 ## Browser Security Notes
 
