@@ -2,11 +2,11 @@
 
 Chrome Extension (Manifest V3) bridge between **Bitfocus Companion** (`bitfocus/companion-module-zipsolutions-zipcaptions`) and [Zip Captions](https://zipcaptions.app).
 
-!(https://github.com/crippit/zipkeys/blob/main/images/01-screenshot-live-control-1280x800.png)
-!(https://github.com/crippit/zipkeys/blob/main/images/02-screenshot-popup-setup-1280x800.png)
-!(https://github.com/crippit/zipkeys/blob/main/images/03-screenshot-translation-split-1280x800.png)
-!(https://github.com/crippit/zipkeys/blob/main/images/04-screenshot-pip-display-1280x800.png)
-!(https://github.com/crippit/zipkeys/blob/main/images/05-screenshot-broadcast-feedback-1280x800.png)
+![Live Control](https://github.com/crippit/zipkeys/blob/main/images/01-screenshot-live-control-1280x800.png)
+![Picture in Picture Control](https://github.com/crippit/zipkeys/blob/main/images/02-screenshot-popup-setup-1280x800.png)
+![Translation Control](https://github.com/crippit/zipkeys/blob/main/images/03-screenshot-translation-split-1280x800.png)
+![Picture in Picture Display](https://github.com/crippit/zipkeys/blob/main/images/04-screenshot-pip-display-1280x800.png)
+![Broadcast Control](https://github.com/crippit/zipkeys/blob/main/images/05-screenshot-broadcast-feedback-1280x800.png)
 
 ## What's New in v4.0.0
 
