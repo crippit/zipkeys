@@ -6,6 +6,7 @@ labels: ''
 assignees: ''
 
 ---
+**IF YOU'RE LOOKING FOR GENERAL SUPPORT - PLEASE VISIT THE [_DISCUSSIONS_ TAB](https://github.com/crippit/zipkeys/discussions)**
 
 **Describe the bug**
 A clear and concise description of what the bug is.
